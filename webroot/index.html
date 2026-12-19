@@ -195,7 +195,7 @@
       <span class="mark" aria-hidden="true"></span>
       <div>
         <h1>KERNELINK</h1>
-        <p>内核态 CPU 温控 · v0.2.0-alpha</p>
+        <p>内核态 CPU 温控 · v0.3.0-alpha</p>
       </div>
     </div>
     <div class="status" id="statusPill"><i></i><span id="statusText">连接中</span></div>
@@ -444,7 +444,18 @@
         '</div>';
     }
     $('clusterList').innerHTML = html || '<div class="cluster-empty">暂无集群数据</div>';
-    $('clusterHint').textContent = lines.length ? 'freq_qos max' : '等待模块';
+  }
+
+  function renderZoneInfo(text) {
+    var d = kv(String(text || '').replace(/\n/g, ' '));
+    var zones = d.zones ? d.zones.split(',').filter(function(x){ return x; }) : [];
+    var kind = d.kind || 'unknown';
+    var profile = d.profile ? d.profile : '';
+    if (!zones.length) {
+      $('clusterHint').textContent = '等待温区信息';
+      return;
+    }
+    $('clusterHint').textContent = 'CPU 温区 ' + zones.length + ' · ' + kind + (profile ? ' · ' + profile : '');
   }
 
   function showErr(msg) {
@@ -464,11 +475,13 @@
     pollBusy = true;
     Promise.all([
       exec('cat /sys/kernel/kernelink/status 2>&1', 5000),
-      exec('cat /sys/kernel/kernelink/clusters 2>&1', 5000)
+      exec('cat /sys/kernel/kernelink/clusters 2>&1', 5000),
+      exec('cat "' + DIR + '/zones.discovered" 2>/dev/null', 5000)
     ]).then(function(r){
       pollBusy = false;
       try { renderStatus(r[0]); } catch(e) { showErr('读取状态失败：' + e.message); $('statusText').textContent = '未连接'; $('statusPill').className = 'status bad'; }
       renderClusters(r[1]);
+      renderZoneInfo(r[2]);
     }, function(err){
       pollBusy = false;
       $('statusText').textContent = '模块未加载';
@@ -485,6 +498,8 @@
     "cat /sys/kernel/kernelink/zones 2>&1",
     "echo '=== clusters ==='",
     "cat /sys/kernel/kernelink/clusters 2>&1",
+    "echo '=== all thermal zones ==='",
+    "for z in /sys/class/thermal/thermal_zone*; do [ -d \"$z\" ] && echo \"$(basename $z) $(cat \"$z/type\" 2>/dev/null) $(cat \"$z/temp\" 2>/dev/null)\"; done",
     "echo '=== params ==='",
     "grep -H . /sys/module/kernelink/parameters/* 2>/dev/null",
     "echo '=== module ==='",
@@ -493,7 +508,7 @@
     "uname -a",
     "echo '=== dmesg ==='",
     "dmesg 2>/dev/null | grep -i kernelink | tail -n 40"
-  ].join('; ');
+  ].join('; ') + "; echo '=== zone selection ==='; cat '" + DIR + "/zones.discovered' 2>/dev/null";
   function buildDiag() {
     if (diagBusy) return;
     diagBusy = true;

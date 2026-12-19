@@ -1,6 +1,6 @@
-# KernelInk 内核态 CPU 温控 (0.2.0-alpha)
+# KernelInk 内核态 CPU 温控 (0.3.0-alpha)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.2.0-alpha。
+KernelInk 是一个内核态 CPU 温控调节器 0.3.0-alpha。
 
 目标：
 
@@ -29,6 +29,17 @@ WebUI 通过 KernelSU / SukiSU 的 `webroot` 自动识别。
 - 加载前写入 `.load_state` 的 `pending` 标记；`insmod` 返回后才写入 `ok`。
 - 如果内核在模块 init 阶段崩溃，下次启动看到 `pending` 会改为 `blocked` 并跳过自动加载，避免无限启动循环。
 - 需要重试时删除模块目录中的 `.load_state` 后重启；更新到新版本时旧版本的 blocked 状态不会被沿用。
+
+## 6.6 / 6.12 兼容性
+
+- 源码通过 `LINUX_VERSION_CODE` 适配两套 thermal API：
+  - 6.6：`thermal_zone_get_num_trips()` / `thermal_zone_get_trip()`
+  - 6.10+（含 6.12）：`thermal_zone_for_each_trip()`
+  - 统一使用 `thermal_zone_device(tz)`，不直接访问 `struct thermal_zone_device` 内部字段。
+- 可按目标内核构建，产物通过 `scripts/build-kernel.sh` 输出到 `dist/kernel/<kernelrelease>/kernelink.ko`；`service.sh` 优先加载与 `uname -r` 匹配的产物。
+- 各厂商温区命名由 `scripts/discover-zones.sh` 扫描，并通过 `zones=` 传给模块；可用 `profiles/` 或 `zone_profile` 覆盖。
+- 当前详细执行清单见 [docs/compat-6.6-6.12-plan.md](docs/compat-6.6-6.12-plan.md)。
+- **仍需按内核分别构建，不存在单一全机型 `.ko`。**
 
 ## 编译
 
@@ -60,6 +71,16 @@ rmmod kernelink
 - 保持无 trip/governor/hotplug/PMIC 修改的安全边界；
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
 
+
+## 0.3.0-alpha
+
+- 6.6 / 6.12 thermal API 兼容层：不透明热区结构、trip 迭代、设备引用。
+- 新增 `zones=` 模块参数；`service.sh` 扫描 `/sys/class/thermal` 并通过 profile 覆盖。
+- 新增 `scripts/discover-zones.sh`、`profiles/` 机制和通用 CPU/回退温区识别。
+- 新增 cpufreq policy 通知器，处理 policy 创建/移除，避免持有 policy 引用阻塞 CPU 离线。
+- 移除 `freq_table` 强制要求，支持初始 `min == max`，每轮刷新 policy min/max，集群上限 16。
+- 新增 `scripts/build-kernel.sh` 和 `docs/build-matrix.md`；按 `uname -r` 选择 `kernel/<release>/kernelink.ko`。
+- 执行清单：[docs/compat-6.6-6.12-plan.md](docs/compat-6.6-6.12-plan.md)。
 
 ## 0.2.0-alpha
 

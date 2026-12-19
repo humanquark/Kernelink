@@ -1,0 +1,106 @@
+# KernelInk 6.6 / 6.12 全机型适配计划
+
+> 基线：KernelInk 0.2.0-alpha（OnePlus Ace 6 / SM8750 / 6.6.118 单内核验证版）
+>
+> 状态：执行中。每完成一项在本文件打勾；设备验证项需要对应内核源码和真机。
+>
+> 执行版本：`0.3.0-alpha`（基线 `0.2.0-alpha`）。
+
+## 当前执行状态（0.3.0-alpha）
+
+- Phase 1：源码兼容层完成；6.6 `W=1` 编译 + modpost 通过；6.12 使用最小 arm64
+  config 生成 vmlinux/Module.symvers 后编译 + modpost 通过。真机 6.12 仍待验证。
+- Phase 2：`zones` 参数、用户态扫描、profile 覆盖、通用 CPU/回退识别、诊断与
+  WebUI 温区来源展示已完成；真实厂商 sysfs 和真机验证待补。
+- Phase 3：`freq_table` 移除、动态 policy 范围、集群上限 16、`min==max`、
+  cpufreq policy 通知器、离线/0 值/热区失败处理已完成；6.12 生命周期真机待测。
+- Phase 4：单内核构建脚本、`uname -r` 制品选择、构建矩阵文档已完成；多机型
+  正式产物和逐产物验证待补。
+
+## 目标
+
+- 同一份源码按 6.6 与 6.12 内核分别构建；
+- 不再依赖单台机型的温区硬编码；
+- 提供可发现的温区列表、profile、诊断和降级路径；
+- 不在没有对应内核源码/真机验证时宣称“全机型可用”。
+
+## 兼容性结论
+
+- 基线 `0.2.0-alpha` 的 `.ko` 仅匹配：
+  - `6.6.118-android15-8-g9bc34d5b0c79-abogki537459655-4k`
+- 6.12 的 API 变化：
+  - `struct thermal_zone_device` 不透明，不能访问 `tz->device`；
+  - `thermal_zone_get_num_trips()` / `thermal_zone_get_trip()` 已移除；
+  - 6.10+ 提供 `thermal_zone_for_each_trip()`；
+  - `thermal_zone_device()` 获取 device 引用。
+- 不能发布单一 `.ko` 支持所有 6.6/6.12 机型，必须按内核 `vermagic` 构建。
+
+---
+
+## Phase 1：6.6/6.12 API 兼容层
+
+目标：同一份源码可以针对 6.6 和 6.12 编译。
+
+- [x] 增加 `linux/version.h` 与版本宏。
+- [x] 所有 `tz->device` 改为 `thermal_zone_device()`。
+- [x] 6.10+ 使用 `thermal_zone_for_each_trip()`。
+- [x] 6.6 使用旧的 `thermal_zone_get_num_trips()` / `thermal_zone_get_trip()`。
+- [x] 提供 `KERNELINK_USE_LEGACY_TRIP_API` 编译开关。
+- [x] 验证 6.6 与 6.12 的编译接口。
+- [x] 验证 `modpost` 无未解析符号。
+
+**验收**：两棵内核源码树均无编译错误，无 6.12 已移除符号引用。
+
+> 进度：6.6 编译通过（W=1，无未解析符号）；6.12 使用最小 arm64 配置
+> 生成 vmlinux/Module.symvers 后，模块编译 + modpost 通过。该验证只证明接口兼容，
+> 不等于 6.12 真机/Android GKI KMI 已验证。
+
+## Phase 2：温区抽象与全机型发现
+
+目标：不再依赖硬编码的 SoC 温区名字。
+
+- [x] 增加 `zones` 模块参数。
+- [x] 显式列表模式绕过 `cpu_therm` 硬编码过滤。
+- [x] `service.sh` 增加 `/sys/class/thermal` 扫描。
+- [x] 增加通用 CPU 温区识别。
+- [x] 增加 `profiles/` 机型 profile 机制。
+- [x] profile 优先级：显式配置 > 通用扫描 > 旧自动猜测。
+- [x] 诊断中输出全部温区、类型/温度、选中温区、排除温区、来源。
+- [x] WebUI 显示温区来源与数量。
+- [x] 以 fixtures 覆盖 Qualcomm/MediaTek/Exynos/generic 命名。
+- [ ] 真机验证至少 6.6 Qualcomm、6.6/6.12 MediaTek、6.6/6.12 Exynos、6.12 GKI、未知设备显式列表。
+
+> 已实现通用扫描和显式 profile 覆盖；还缺各厂商真机 sysfs 样本与真机加载验证。
+
+## Phase 3：全机型控制层适配
+
+- [x] 移除 `policy->freq_table` 强制要求。
+- [x] 支持初始 `min == max` 的 policy。
+- [x] 增加 policy min/max 动态刷新。
+- [x] 增加 CPU hotplug / policy 变化处理。
+- [x] 支持 `KI_MAX_CLUSTERS=16`。
+- [x] 处理 CPU 离线、policy 0 值、热区暂时不可读。
+- [x] 处理没有合法 CPU 温区的降级模式。
+- [ ] 验证 6.12 cpufreq policy 生命周期。
+
+> 已增加 CPUFREQ_POLICY_NOTIFIER 处理 CREATE/REMOVE；仍需 6.12 生命周期实机测试。
+- [ ] 真机验证加载、控制、rmmod 和重启。
+
+## Phase 4：构建矩阵与发布
+
+- [x] 新增构建矩阵配置。
+- [ ] 生成每个 `vermagic` 对应的 `.ko`。
+- [x] `service.sh` 按内核版本选择对应 `.ko`。
+- [ ] 生成多个 release artifact，而不是一个全机型二进制。
+- [ ] 每个 artifact 记录 kernel version、vermagic、适用 SoC/机型、sha256、profile。
+- [x] 更新 README：单源码、按内核构建。
+
+---
+
+## 验证与风险
+
+- 6.12 源码/真机当前未在工作区，涉及 6.12 的运行验证必须补环境。
+- 6.12 vendor 可能回移植 API；使用构建宏覆盖实际接口。
+- Android GKI KMI 可能限制符号；需对每个目标内核检查 `Module.symvers`。
+- 同名温区：`thermal_zone_get_zone_by_name()` 对同名类型返回 `-EEXIST`；profile/扫描需标记。
+- 模块签名、vermagic、modversions 必须匹配；不同内核不能共用 `.ko`。
