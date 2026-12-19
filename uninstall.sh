@@ -10,5 +10,5 @@ case "$0" in
 esac
 
 rmmod kernelink 2>/dev/null
-rm -f "$MODDIR/.load_state" "$MODDIR/load.log" 2>/dev/null
+rm -f "$MODDIR/.load_state" "$MODDIR/load.log" "$MODDIR/wall.conf" 2>/dev/null
 exit 0

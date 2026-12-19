@@ -50,6 +50,16 @@ if [ ! -r "$KO" ]; then
     exit 0
 fi
 
+_WALL=95
+if [ -r "$MODDIR/wall.conf" ]; then
+    _w=""
+    IFS= read -r _w < "$MODDIR/wall.conf" 2>/dev/null
+    case "$_w" in
+        ''|*[!0-9]*) ;;
+        *) [ "$_w" -ge 70 ] && [ "$_w" -le 105 ] && _WALL=$_w ;;
+    esac
+fi
+
 # service.sh runs at late_start; wait briefly for thermal zones and cpufreq
 # policies to exist.  Avoid a long foreground wait so boot is not delayed.
 _have_zone=0
@@ -79,7 +89,7 @@ if ! printf '%s:pending\n' "$VER" > "$STATE" 2>/dev/null; then
     exit 0
 fi
 
-insmod "$KO" wall_c=95 >> "$LOG" 2>&1
+insmod "$KO" wall_c="$_WALL" >> "$LOG" 2>&1
 _rc=$?
 if [ "$_rc" -ne 0 ]; then
     printf '%s:failed\n' "$VER" > "$STATE" 2>/dev/null

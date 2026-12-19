@@ -33,10 +33,13 @@
 #include <linux/mutex.h>
 #include <linux/device.h>
 #include <linux/atomic.h>
+#include <linux/kstrtox.h>
 
 #define KI_MAX_CLUSTERS 8
 #define KI_MAX_ZONES 64
 #define KI_DEFAULT_WALL_C 95
+#define KI_MIN_WALL_C 70
+#define KI_MAX_WALL_C 105
 #define KI_DEFAULT_TARGET_MARGIN_C 5
 #define KI_DEFAULT_KNEE_MARGIN_C 8
 #define KI_DEFAULT_INTERVAL_MS 100
@@ -49,7 +52,7 @@
 
 static int wall_c = KI_DEFAULT_WALL_C;
 module_param(wall_c, int, 0444);
-MODULE_PARM_DESC(wall_c, "Hard wall temperature in C (default 95)");
+MODULE_PARM_DESC(wall_c, "Hard wall temperature in C (70..105, default 95)");
 
 static int target_margin_c = KI_DEFAULT_TARGET_MARGIN_C;
 module_param(target_margin_c, int, 0444);
@@ -376,12 +379,12 @@ static int ki_clamp_step(struct ki_cluster *c, unsigned int want)
 
 static void ki_update_clusters(int temp_mc)
 {
-	int i;
-	int scale = ki_scale_from_temp(temp_mc);
+	int i, scale;
 	unsigned int want, next, pmin, pmax;
 	int ret;
 
 	mutex_lock(&ki_lock);
+	scale = ki_scale_from_temp(temp_mc);
 	for (i = 0; i < ki_cluster_count; i++) {
 		struct ki_cluster *c = &ki_clusters[i];
 
@@ -508,13 +511,49 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 
 	mutex_lock(&ki_lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		      "ready=%d enabled=%d temp_mc=%d scale=%d clusters=%d zones=%d\n",
+		      "ready=%d enabled=%d temp_mc=%d scale=%d clusters=%d zones=%d wall_c=%d target_mc=%d knee_mc=%d interval_ms=%d\n",
 		      atomic_read(&ki_ready), enabled, ki_last_temp_mc, ki_last_scale,
-		      ki_cluster_count, ki_zone_count);
+		      ki_cluster_count, ki_zone_count, wall_c,
+		      (wall_c - target_margin_c) * 1000,
+		      (wall_c - target_margin_c - knee_margin_c) * 1000,
+		      interval_ms);
 	mutex_unlock(&ki_lock);
 	return n;
 }
 
+static ssize_t wall_c_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	ssize_t n;
+
+	mutex_lock(&ki_lock);
+	n = scnprintf(buf, PAGE_SIZE, "%d\n", wall_c);
+	mutex_unlock(&ki_lock);
+	return n;
+}
+
+static ssize_t wall_c_store(struct kobject *kobj, struct kobj_attribute *attr,
+			    const char *buf, size_t count)
+{
+	int val;
+	int ret;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (val < KI_MIN_WALL_C || val > KI_MAX_WALL_C)
+		return -EINVAL;
+
+	mutex_lock(&ki_lock);
+	wall_c = val;
+	mutex_unlock(&ki_lock);
+	if (debug)
+		pr_info("kernelink: wall_c set to %d C\n", val);
+	return count;
+}
+
+static struct kobj_attribute ki_attr_wall =
+	__ATTR(wall_c, 0644, wall_c_show, wall_c_store);
 static struct kobj_attribute ki_attr_status =
 	__ATTR(status, 0444, status_show, NULL);
 static struct kobj_attribute ki_attr_zones =
@@ -523,6 +562,7 @@ static struct kobj_attribute ki_attr_clusters =
 	__ATTR(clusters, 0444, cluster_list_show, NULL);
 
 static struct attribute *ki_attrs[] = {
+	&ki_attr_wall.attr,
 	&ki_attr_status.attr,
 	&ki_attr_zones.attr,
 	&ki_attr_clusters.attr,
@@ -537,7 +577,7 @@ static int __init kernelink_init(void)
 {
 	int ret;
 
-	if (wall_c < 40 || wall_c > 125) {
+	if (wall_c < KI_MIN_WALL_C || wall_c > KI_MAX_WALL_C) {
 		pr_err("kernelink: invalid wall_c=%d\n", wall_c);
 		return -EINVAL;
 	}
@@ -594,7 +634,7 @@ static int __init kernelink_init(void)
 
 	atomic_set(&ki_ready, 1);
 	ret = 0;
-	pr_info("kernelink: loaded v0.1.0-alpha2 wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	pr_info("kernelink: loaded v0.2.0-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
@@ -623,4 +663,4 @@ module_exit(kernelink_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DSH, humanquark");
 MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
-MODULE_VERSION("0.1.0-alpha2");
+MODULE_VERSION("0.2.0-alpha");

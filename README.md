@@ -1,6 +1,6 @@
-# KernelInk 内核态 CPU 温控 (0.1.0-alpha2)
+# KernelInk 内核态 CPU 温控 (0.2.0-alpha)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.1.0-alpha2。
+KernelInk 是一个内核态 CPU 温控调节器 0.2.0-alpha。
 
 目标：
 
@@ -10,6 +10,17 @@ KernelInk 是一个内核态 CPU 温控调节器 0.1.0-alpha2。
 - 模块卸载自动释放所有 freq_qos 请求。
 
 当前版本仅验证 OnePlus Ace 6 / SM8750（内核 6.6.118）接口路径。
+
+## KSU WebUI
+
+`webroot/index.html` 提供独立的黑色/蓝色液态玻璃界面：
+
+- 温度墙滑块（70–105℃，写入 `/sys/kernel/kernelink/wall_c`，并保存到 `wall.conf` 供下次启动加载）；
+- 当前 CPU 结温、目标/满频阈值、当前输出；
+- 每集群 freq_qos 上限/比例；
+- 诊断数据折叠区，一次复制 status / zones / clusters / 参数 / dmesg。
+
+WebUI 通过 KernelSU / SukiSU 的 `webroot` 自动识别。
 
 ## 自动加载与启动保护
 
@@ -49,6 +60,13 @@ rmmod kernelink
 - 保持无 trip/governor/hotplug/PMIC 修改的安全边界；
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
 
+
+## 0.2.0-alpha
+
+- 新增 KSU WebUI（黑色/蓝色液态玻璃，精简布局）：温度墙滑块、集群状态、诊断数据。
+- 新增可写 sysfs `/sys/kernel/kernelink/wall_c`，运行时调整温度墙并持久化到 `wall.conf`；启动时由 `service.sh` 读取。
+- `status` 增加 `wall_c`、`target_mc`、`knee_mc`、`interval_ms`，供 WebUI 实时展示。
+- 模块加载仍由 `service.sh` 完成并保留启动失败保护。
 
 ## 0.1.0-alpha2 bug 修复
 
