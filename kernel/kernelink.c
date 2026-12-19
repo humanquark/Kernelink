@@ -2,16 +2,18 @@
 /*
  * kernelink.c -- Kernel-space CPU thermal controller
  *
- * Scope:
- *   - read physical CPU thermal zones
- *   - drive per-policy FREQ_QOS_MAX requests
- *   - release all requests on module exit
+ * Alpha control model:
+ *   - sample physical CPU thermal zones in a delayed work item
+ *   - apply a per-cluster FREQ_QOS_MAX request
+ *   - no thermal trip, governor, hotplug or PMIC register mutation
+ *   - all requests are removed in module exit
  *
- * Non-goals:
- *   - no trip modification
- *   - no governor modification
- *   - no CPU hotplug/offline manipulation
- *   - no direct PMIC/PLL/clock register access
+ * The controller is deliberately layered:
+ *   1. zone discovery / validation
+ *   2. per-cluster object + freq_qos request
+ *   3. temperature policy mapping
+ *   4. smoothed output limiter
+ *   5. optional sysfs snapshot for user-space observation
  */
 
 #include <linux/module.h>
@@ -27,8 +29,11 @@
 #include <linux/delay.h>
 #include <linux/cpumask.h>
 #include <linux/sysfs.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
 
 #define KI_MAX_CLUSTERS 8
+#define KI_MAX_ZONES 64
 #define KI_DEFAULT_WALL_C 95
 #define KI_DEFAULT_TARGET_MARGIN_C 5
 #define KI_DEFAULT_KNEE_MARGIN_C 8
@@ -38,6 +43,7 @@
 #define KI_DEFAULT_STEP_PCT 15
 #define KI_DEFAULT_MIN_SCALE 25
 #define KI_DEFAULT_START_DELAY_MS 30000
+#define KI_DEFAULT_PASSIVE_SPAN_C 15
 
 static int wall_c = KI_DEFAULT_WALL_C;
 module_param(wall_c, int, 0444);
@@ -78,6 +84,7 @@ MODULE_PARM_DESC(startup_delay_ms, "Delay before first control sample in ms (def
 struct ki_zone {
 	struct thermal_zone_device *tz;
 	const char *name;
+	int passive_trip_mc;
 };
 
 struct ki_cluster {
@@ -90,7 +97,7 @@ struct ki_cluster {
 	unsigned int cpu;
 };
 
-static struct ki_zone ki_zones[64];
+static struct ki_zone ki_zones[KI_MAX_ZONES];
 static int ki_zone_count;
 
 static struct ki_cluster ki_clusters[KI_MAX_CLUSTERS];
@@ -98,6 +105,11 @@ static int ki_cluster_count;
 
 static struct delayed_work ki_work;
 static int ki_ready;
+static int ki_last_temp_mc;
+static int ki_last_scale = 100;
+static int ki_last_update_jiffies;
+static DEFINE_MUTEX(ki_lock);
+static struct kobject *ki_kobj;
 
 static int ki_str_contains(const char *s, const char *needle)
 {
@@ -110,7 +122,6 @@ static int ki_is_cpu_zone_name(const char *type)
 {
 	if (!type)
 		return 0;
-	/* Physical CPU zones on Snapdragon: cpu-0-0, cpu-1-0-0, cpu7... */
 	if (!strncmp(type, "cpu-", 4))
 		return 1;
 	if (!strncmp(type, "cpu", 3))
@@ -126,9 +137,24 @@ static void ki_zone_add(struct thermal_zone_device *tz, const char *type)
 		return;
 	if (ki_zone_count >= (int)ARRAY_SIZE(ki_zones))
 		return;
+
 	ki_zones[ki_zone_count].tz = tz;
 	ki_zones[ki_zone_count].name = type;
+	ki_zones[ki_zone_count].passive_trip_mc = 0;
 	ki_zone_count++;
+}
+
+static int ki_trip_cb(struct thermal_trip *trip, void *data)
+{
+	int *best = data;
+
+	if (!trip || trip->type != THERMAL_TRIP_PASSIVE)
+		return 0;
+	if (trip->temperature < 50000 || trip->temperature > 130000)
+		return 0;
+	if (*best == 0 || trip->temperature < *best)
+		*best = trip->temperature;
+	return 0;
 }
 
 static void ki_scan_known_zones(void)
@@ -149,6 +175,13 @@ static void ki_scan_known_zones(void)
 			if (IS_ERR_OR_NULL(tz))
 				continue;
 			ki_zone_add(tz, thermal_zone_device_type(tz));
+			if (ki_zone_count > 0 && ki_zone_count <= (int)ARRAY_SIZE(ki_zones)) {
+				int best = 0;
+				struct ki_zone *z = &ki_zones[ki_zone_count - 1];
+
+				for_each_thermal_trip(z->tz, ki_trip_cb, &best);
+				z->passive_trip_mc = best;
+			}
 		}
 	}
 }
@@ -162,7 +195,6 @@ static int ki_read_temp_mc(int *out_mc)
 			continue;
 		if (thermal_zone_get_temp(ki_zones[i].tz, &temp) != 0)
 			continue;
-		/* Skip invalid/reset sensors early in boot. */
 		if (temp < -40000 || temp > 150000)
 			continue;
 		if (temp > max_temp)
@@ -228,8 +260,6 @@ static void ki_discover_clusters(void)
 		p = cpufreq_cpu_get(cpu);
 		if (!p)
 			continue;
-		/* Compare policy object identity; all CPUs in one cluster share
-		 * the same cpufreq_policy. */
 		for (i = 0; i < ki_cluster_count; i++) {
 			if (ki_clusters[i].policy == p) {
 				dup = 1;
@@ -309,6 +339,7 @@ static void ki_update_clusters(int temp_mc)
 	unsigned int want, next;
 	int ret;
 
+	mutex_lock(&ki_lock);
 	for (i = 0; i < ki_cluster_count; i++) {
 		struct ki_cluster *c = &ki_clusters[i];
 
@@ -328,6 +359,10 @@ static void ki_update_clusters(int temp_mc)
 			pr_warn("kernelink: freq_qos_update_request failed %d\n", ret);
 		}
 	}
+	ki_last_temp_mc = temp_mc;
+	ki_last_scale = scale;
+	ki_last_update_jiffies = jiffies;
+	mutex_unlock(&ki_lock);
 }
 
 static void ki_work_fn(struct work_struct *work)
@@ -346,6 +381,7 @@ static void ki_remove_all_requests(void)
 {
 	int i;
 
+	mutex_lock(&ki_lock);
 	for (i = 0; i < ki_cluster_count; i++) {
 		struct ki_cluster *c = &ki_clusters[i];
 
@@ -359,7 +395,70 @@ static void ki_remove_all_requests(void)
 		c->active = 0;
 	}
 	ki_cluster_count = 0;
+	mutex_unlock(&ki_lock);
 }
+
+static ssize_t zone_list_show(struct kobject *kobj, struct kobj_attribute *attr,
+			      char *buf)
+{
+	int i, n = 0;
+
+	for (i = 0; i < ki_zone_count && n < PAGE_SIZE - 64; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%s: temp=%d trip=%d\n",
+			       ki_zones[i].name, ki_last_temp_mc,
+			       ki_zones[i].passive_trip_mc);
+	return n;
+}
+
+static ssize_t cluster_list_show(struct kobject *kobj, struct kobj_attribute *attr,
+				 char *buf)
+{
+	int i, n = 0;
+
+	mutex_lock(&ki_lock);
+	for (i = 0; i < ki_cluster_count && n < PAGE_SIZE - 80; i++) {
+		struct ki_cluster *c = &ki_clusters[i];
+
+		n += scnprintf(buf + n, PAGE_SIZE - n,
+			       "cpu=%u min=%u max=%u req=%u scale=%d\n",
+			       c->cpu, c->min_freq, c->max_freq,
+			       c->last_req, ki_last_scale);
+	}
+	mutex_unlock(&ki_lock);
+	return n;
+}
+
+static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
+			   char *buf)
+{
+	ssize_t n;
+
+	mutex_lock(&ki_lock);
+	n = scnprintf(buf, PAGE_SIZE,
+		      "ready=%d enabled=%d temp_mc=%d scale=%d clusters=%d zones=%d\n",
+		      ki_ready, enabled, ki_last_temp_mc, ki_last_scale,
+		      ki_cluster_count, ki_zone_count);
+	mutex_unlock(&ki_lock);
+	return n;
+}
+
+static struct kobj_attribute ki_attr_status =
+	__ATTR(status, 0444, status_show, NULL);
+static struct kobj_attribute ki_attr_zones =
+	__ATTR(zones, 0444, zone_list_show, NULL);
+static struct kobj_attribute ki_attr_clusters =
+	__ATTR(clusters, 0444, cluster_list_show, NULL);
+
+static struct attribute *ki_attrs[] = {
+	&ki_attr_status.attr,
+	&ki_attr_zones.attr,
+	&ki_attr_clusters.attr,
+	NULL,
+};
+
+static const struct attribute_group ki_attr_group = {
+	.attrs = ki_attrs,
+};
 
 static int __init kernelink_init(void)
 {
@@ -390,6 +489,10 @@ static int __init kernelink_init(void)
 		min_scale = 1;
 	if (min_scale > 100)
 		min_scale = 100;
+	if (startup_delay_ms < 0)
+		startup_delay_ms = 0;
+	if (startup_delay_ms > 120000)
+		startup_delay_ms = 120000;
 
 	ki_zone_count = 0;
 	ki_scan_known_zones();
@@ -401,19 +504,21 @@ static int __init kernelink_init(void)
 	ki_discover_clusters();
 	if (ki_cluster_count == 0) {
 		pr_err("kernelink: no usable cpufreq policy found\n");
+		ki_remove_all_requests();
 		return -ENODEV;
 	}
 
-	/* Wait until the initial thermal sensor calibration window has passed,
-	 * matching the behavior of the previous thermal_wall module. */
-	if (startup_delay_ms < 0)
-		startup_delay_ms = 0;
-	if (startup_delay_ms > 120000)
-		startup_delay_ms = 120000;
+	ki_kobj = kobject_create_and_add("kernelink", kernel_kobj);
+	if (!ki_kobj) {
+		pr_warn("kernelink: sysfs status unavailable\n");
+	} else if (sysfs_create_group(ki_kobj, &ki_attr_group)) {
+		kobject_put(ki_kobj);
+		ki_kobj = NULL;
+	}
 
-	ret = 0;
 	ki_ready = 1;
-	pr_info("kernelink: loaded wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	ret = 0;
+	pr_info("kernelink: loaded v0.1.0-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
@@ -426,6 +531,11 @@ static void __exit kernelink_exit(void)
 	ki_ready = 0;
 	cancel_delayed_work_sync(&ki_work);
 	ki_remove_all_requests();
+	if (ki_kobj) {
+		sysfs_remove_group(ki_kobj, &ki_attr_group);
+		kobject_put(ki_kobj);
+		ki_kobj = NULL;
+	}
 	pr_info("kernelink: unloaded, freq_qos requests released\n");
 }
 
@@ -433,6 +543,6 @@ module_init(kernelink_init);
 module_exit(kernelink_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("DSH");
-MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller");
-MODULE_VERSION("0.1.0");
+MODULE_AUTHOR("DSH, humanquark");
+MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
+MODULE_VERSION("0.1.0-alpha");

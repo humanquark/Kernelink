@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # KernelSU / SukiSU installer for KernelInk
 ui_print ""
-ui_print "  KernelInk 内核态 CPU 温控"
+ui_print "  KernelInk 内核态 CPU 温控 0.1.0-alpha"
 ui_print "  - 内核态延迟工作队列采样 + 每集群 freq_qos"
 ui_print "  - 不修改 trip、governor、hotplug 或 PMIC"
 ui_print "  - 卸载模块即自动释放全部频率请求"

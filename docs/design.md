@@ -1,5 +1,7 @@
 # KernelInk 设计说明
 
+当前发布：`0.1.0-alpha`。
+
 ## 目标
 
 - 内核态 `delayed_work` 周期采样 CPU 物理温区；
