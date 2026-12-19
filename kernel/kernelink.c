@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * kernelink.c -- Kernel-space CPU thermal controller
+ *
+ * Scope:
+ *   - read physical CPU thermal zones
+ *   - drive per-policy FREQ_QOS_MAX requests
+ *   - release all requests on module exit
+ *
+ * Non-goals:
+ *   - no trip modification
+ *   - no governor modification
+ *   - no CPU hotplug/offline manipulation
+ *   - no direct PMIC/PLL/clock register access
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/thermal.h>
+#include <linux/cpufreq.h>
+#include <linux/pm_qos.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
+#include <linux/err.h>
+#include <linux/string.h>
+#include <linux/delay.h>
+#include <linux/cpumask.h>
+#include <linux/sysfs.h>
+
+#define KI_MAX_CLUSTERS 8
+#define KI_DEFAULT_WALL_C 95
+#define KI_DEFAULT_TARGET_MARGIN_C 5
+#define KI_DEFAULT_KNEE_MARGIN_C 8
+#define KI_DEFAULT_INTERVAL_MS 100
+#define KI_MIN_INTERVAL_MS 50
+#define KI_MAX_INTERVAL_MS 2000
+#define KI_DEFAULT_STEP_PCT 15
+#define KI_DEFAULT_MIN_SCALE 25
+#define KI_DEFAULT_START_DELAY_MS 30000
+
+static int wall_c = KI_DEFAULT_WALL_C;
+module_param(wall_c, int, 0444);
+MODULE_PARM_DESC(wall_c, "Hard wall temperature in C (default 95)");
+
+static int target_margin_c = KI_DEFAULT_TARGET_MARGIN_C;
+module_param(target_margin_c, int, 0444);
+MODULE_PARM_DESC(target_margin_c, "Target = wall - margin in C (default 5)");
+
+static int knee_margin_c = KI_DEFAULT_KNEE_MARGIN_C;
+module_param(knee_margin_c, int, 0444);
+MODULE_PARM_DESC(knee_margin_c, "Full frequency threshold = target - margin in C (default 8)");
+
+static int interval_ms = KI_DEFAULT_INTERVAL_MS;
+module_param(interval_ms, int, 0444);
+MODULE_PARM_DESC(interval_ms, "Sampling interval in ms (default 100, min 50)");
+
+static int max_step_pct = KI_DEFAULT_STEP_PCT;
+module_param(max_step_pct, int, 0444);
+MODULE_PARM_DESC(max_step_pct, "Max output change per sample in percent (default 15)");
+
+static int min_scale = KI_DEFAULT_MIN_SCALE;
+module_param(min_scale, int, 0444);
+MODULE_PARM_DESC(min_scale, "Minimum scale percent (default 25)");
+
+static int enabled = 1;
+module_param(enabled, int, 0444);
+MODULE_PARM_DESC(enabled, "Enable control (default 1)");
+
+static int debug;
+module_param(debug, int, 0444);
+MODULE_PARM_DESC(debug, "Verbose control logging (default 0)");
+
+static int startup_delay_ms = KI_DEFAULT_START_DELAY_MS;
+module_param(startup_delay_ms, int, 0444);
+MODULE_PARM_DESC(startup_delay_ms, "Delay before first control sample in ms (default 30000)");
+
+struct ki_zone {
+	struct thermal_zone_device *tz;
+	const char *name;
+};
+
+struct ki_cluster {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request qos_req;
+	unsigned int min_freq;
+	unsigned int max_freq;
+	unsigned int last_req;
+	int active;
+	unsigned int cpu;
+};
+
+static struct ki_zone ki_zones[64];
+static int ki_zone_count;
+
+static struct ki_cluster ki_clusters[KI_MAX_CLUSTERS];
+static int ki_cluster_count;
+
+static struct delayed_work ki_work;
+static int ki_ready;
+
+static int ki_str_contains(const char *s, const char *needle)
+{
+	if (!s || !needle)
+		return 0;
+	return strstr(s, needle) != NULL;
+}
+
+static int ki_is_cpu_zone_name(const char *type)
+{
+	if (!type)
+		return 0;
+	/* Physical CPU zones on Snapdragon: cpu-0-0, cpu-1-0-0, cpu7... */
+	if (!strncmp(type, "cpu-", 4))
+		return 1;
+	if (!strncmp(type, "cpu", 3))
+		return 1;
+	return 0;
+}
+
+static void ki_zone_add(struct thermal_zone_device *tz, const char *type)
+{
+	if (!type || !ki_is_cpu_zone_name(type))
+		return;
+	if (ki_str_contains(type, "cpu_therm") || ki_str_contains(type, "cpu-therm"))
+		return;
+	if (ki_zone_count >= (int)ARRAY_SIZE(ki_zones))
+		return;
+	ki_zones[ki_zone_count].tz = tz;
+	ki_zones[ki_zone_count].name = type;
+	ki_zone_count++;
+}
+
+static void ki_scan_known_zones(void)
+{
+	static const char * const patterns[] = {
+		"cpu-0-%d", "cpu-1-%d", "cpu-2-%d", "cpu-3-%d",
+		"cpu-0-0-%d", "cpu-0-1-%d", "cpu-1-0-%d", "cpu-1-1-%d",
+	};
+	int p, i;
+
+	for (p = 0; p < ARRAY_SIZE(patterns); p++) {
+		for (i = 0; i < 16; i++) {
+			char name[THERMAL_NAME_LENGTH];
+			struct thermal_zone_device *tz;
+
+			snprintf(name, sizeof(name), patterns[p], i);
+			tz = thermal_zone_get_zone_by_name(name);
+			if (IS_ERR_OR_NULL(tz))
+				continue;
+			ki_zone_add(tz, thermal_zone_device_type(tz));
+		}
+	}
+}
+
+static int ki_read_temp_mc(int *out_mc)
+{
+	int i, temp, max_temp = THERMAL_TEMP_INVALID;
+
+	for (i = 0; i < ki_zone_count; i++) {
+		if (!ki_zones[i].tz)
+			continue;
+		if (thermal_zone_get_temp(ki_zones[i].tz, &temp) != 0)
+			continue;
+		/* Skip invalid/reset sensors early in boot. */
+		if (temp < -40000 || temp > 150000)
+			continue;
+		if (temp > max_temp)
+			max_temp = temp;
+	}
+	if (max_temp == THERMAL_TEMP_INVALID)
+		return -EAGAIN;
+	*out_mc = max_temp;
+	return 0;
+}
+
+static int ki_register_policy(unsigned int cpu)
+{
+	struct cpufreq_policy *policy;
+	struct ki_cluster *c;
+	int ret;
+
+	policy = cpufreq_cpu_get(cpu);
+	if (!policy)
+		return -ENODEV;
+	if (!policy->freq_table || policy->min >= policy->max) {
+		cpufreq_cpu_put(policy);
+		return -EINVAL;
+	}
+	if (ki_cluster_count >= KI_MAX_CLUSTERS) {
+		cpufreq_cpu_put(policy);
+		return -ENOSPC;
+	}
+
+	c = &ki_clusters[ki_cluster_count];
+	memset(c, 0, sizeof(*c));
+	c->policy = policy;
+	c->cpu = cpu;
+	c->min_freq = policy->min;
+	c->max_freq = policy->max;
+	c->last_req = policy->max;
+
+	ret = freq_qos_add_request(&policy->constraints, &c->qos_req,
+				   FREQ_QOS_MAX, c->max_freq);
+	if (ret < 0) {
+		cpufreq_cpu_put(policy);
+		c->policy = NULL;
+		return ret;
+	}
+	c->active = 1;
+	ki_cluster_count++;
+	if (debug)
+		pr_info("kernelink: policy cpu=%u min=%u max=%u\n",
+			cpu, c->min_freq, c->max_freq);
+	return 0;
+}
+
+static void ki_discover_clusters(void)
+{
+	unsigned int cpu;
+	int i;
+
+	ki_cluster_count = 0;
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *p;
+		int dup = 0;
+
+		p = cpufreq_cpu_get(cpu);
+		if (!p)
+			continue;
+		/* Compare policy object identity; all CPUs in one cluster share
+		 * the same cpufreq_policy. */
+		for (i = 0; i < ki_cluster_count; i++) {
+			if (ki_clusters[i].policy == p) {
+				dup = 1;
+				break;
+			}
+		}
+		cpufreq_cpu_put(p);
+		if (dup)
+			continue;
+		ki_register_policy(cpu);
+	}
+}
+
+static unsigned int ki_freq_for_scale(struct ki_cluster *c, int scale_pct)
+{
+	unsigned long long span;
+	unsigned int freq;
+
+	if (scale_pct < min_scale)
+		scale_pct = min_scale;
+	if (scale_pct > 100)
+		scale_pct = 100;
+	span = (unsigned long long)(c->max_freq - c->min_freq);
+	freq = c->min_freq + (unsigned int)(span * scale_pct / 100);
+	if (freq < c->min_freq)
+		freq = c->min_freq;
+	if (freq > c->max_freq)
+		freq = c->max_freq;
+	return freq;
+}
+
+static int ki_scale_from_temp(int temp_mc)
+{
+	int wall = wall_c * 1000;
+	int target = (wall_c - target_margin_c) * 1000;
+	int knee = (wall_c - target_margin_c - knee_margin_c) * 1000;
+	int min_pct = min_scale;
+	int mid_pct = 70;
+
+	if (temp_mc <= knee)
+		return 100;
+	if (temp_mc >= wall)
+		return min_pct;
+	if (temp_mc <= target) {
+		int span = target > knee ? target - knee : 1;
+		return 100 - (temp_mc - knee) * (100 - mid_pct) / span;
+	}
+	{
+		int span = wall > target ? wall - target : 1;
+		return mid_pct - (temp_mc - target) * (mid_pct - min_pct) / span;
+	}
+}
+
+static int ki_clamp_step(struct ki_cluster *c, unsigned int want)
+{
+	long delta = (long)c->max_freq - (long)c->min_freq;
+	long max_step = delta * max_step_pct / 100;
+	long next = (long)want;
+
+	if (max_step < 1)
+		max_step = 1;
+	if (next > (long)c->last_req + max_step)
+		next = (long)c->last_req + max_step;
+	if (next < (long)c->last_req - max_step)
+		next = (long)c->last_req - max_step;
+	if (next < (long)c->min_freq)
+		next = (long)c->min_freq;
+	if (next > (long)c->max_freq)
+		next = (long)c->max_freq;
+	return (unsigned int)next;
+}
+
+static void ki_update_clusters(int temp_mc)
+{
+	int i;
+	int scale = ki_scale_from_temp(temp_mc);
+	unsigned int want, next;
+	int ret;
+
+	for (i = 0; i < ki_cluster_count; i++) {
+		struct ki_cluster *c = &ki_clusters[i];
+
+		if (!c->active)
+			continue;
+		want = ki_freq_for_scale(c, scale);
+		next = ki_clamp_step(c, want);
+		if (next == c->last_req)
+			continue;
+		ret = freq_qos_update_request(&c->qos_req, next);
+		if (ret == 0) {
+			c->last_req = next;
+			if (debug)
+				pr_info("kernelink: cpu=%u temp=%d scale=%d freq=%u\n",
+					c->cpu, temp_mc, scale, next);
+		} else {
+			pr_warn("kernelink: freq_qos_update_request failed %d\n", ret);
+		}
+	}
+}
+
+static void ki_work_fn(struct work_struct *work)
+{
+	int temp_mc;
+
+	if (!ki_ready || !enabled)
+		goto reschedule;
+	if (ki_read_temp_mc(&temp_mc) == 0)
+		ki_update_clusters(temp_mc);
+reschedule:
+	schedule_delayed_work(&ki_work, msecs_to_jiffies(interval_ms));
+}
+
+static void ki_remove_all_requests(void)
+{
+	int i;
+
+	for (i = 0; i < ki_cluster_count; i++) {
+		struct ki_cluster *c = &ki_clusters[i];
+
+		if (!c->active)
+			continue;
+		freq_qos_remove_request(&c->qos_req);
+		if (c->policy) {
+			cpufreq_cpu_put(c->policy);
+			c->policy = NULL;
+		}
+		c->active = 0;
+	}
+	ki_cluster_count = 0;
+}
+
+static int __init kernelink_init(void)
+{
+	int ret;
+
+	if (wall_c < 40 || wall_c > 125) {
+		pr_err("kernelink: invalid wall_c=%d\n", wall_c);
+		return -EINVAL;
+	}
+	if (target_margin_c < 1 || target_margin_c >= wall_c - 40) {
+		pr_err("kernelink: invalid target_margin_c=%d\n", target_margin_c);
+		return -EINVAL;
+	}
+	if (knee_margin_c < 1 ||
+	    knee_margin_c >= wall_c - target_margin_c - 40) {
+		pr_err("kernelink: invalid knee_margin_c=%d\n", knee_margin_c);
+		return -EINVAL;
+	}
+	if (interval_ms < KI_MIN_INTERVAL_MS)
+		interval_ms = KI_MIN_INTERVAL_MS;
+	if (interval_ms > KI_MAX_INTERVAL_MS)
+		interval_ms = KI_MAX_INTERVAL_MS;
+	if (max_step_pct < 1)
+		max_step_pct = 1;
+	if (max_step_pct > 100)
+		max_step_pct = 100;
+	if (min_scale < 1)
+		min_scale = 1;
+	if (min_scale > 100)
+		min_scale = 100;
+
+	ki_zone_count = 0;
+	ki_scan_known_zones();
+	if (ki_zone_count == 0) {
+		pr_err("kernelink: no physical CPU thermal zone found\n");
+		return -ENODEV;
+	}
+
+	ki_discover_clusters();
+	if (ki_cluster_count == 0) {
+		pr_err("kernelink: no usable cpufreq policy found\n");
+		return -ENODEV;
+	}
+
+	/* Wait until the initial thermal sensor calibration window has passed,
+	 * matching the behavior of the previous thermal_wall module. */
+	if (startup_delay_ms < 0)
+		startup_delay_ms = 0;
+	if (startup_delay_ms > 120000)
+		startup_delay_ms = 120000;
+
+	ret = 0;
+	ki_ready = 1;
+	pr_info("kernelink: loaded wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+		wall_c, target_margin_c, knee_margin_c, interval_ms,
+		ki_zone_count, ki_cluster_count);
+	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
+	schedule_delayed_work(&ki_work, msecs_to_jiffies(startup_delay_ms + interval_ms));
+	return ret;
+}
+
+static void __exit kernelink_exit(void)
+{
+	ki_ready = 0;
+	cancel_delayed_work_sync(&ki_work);
+	ki_remove_all_requests();
+	pr_info("kernelink: unloaded, freq_qos requests released\n");
+}
+
+module_init(kernelink_init);
+module_exit(kernelink_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("DSH");
+MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller");
+MODULE_VERSION("0.1.0");
