@@ -31,6 +31,8 @@
 #include <linux/sysfs.h>
 #include <linux/kobject.h>
 #include <linux/mutex.h>
+#include <linux/device.h>
+#include <linux/atomic.h>
 
 #define KI_MAX_CLUSTERS 8
 #define KI_MAX_ZONES 64
@@ -43,7 +45,7 @@
 #define KI_DEFAULT_STEP_PCT 15
 #define KI_DEFAULT_MIN_SCALE 25
 #define KI_DEFAULT_START_DELAY_MS 30000
-#define KI_DEFAULT_PASSIVE_SPAN_C 15
+#define KI_MAX_MIN_SCALE 70
 
 static int wall_c = KI_DEFAULT_WALL_C;
 module_param(wall_c, int, 0444);
@@ -67,7 +69,7 @@ MODULE_PARM_DESC(max_step_pct, "Max output change per sample in percent (default
 
 static int min_scale = KI_DEFAULT_MIN_SCALE;
 module_param(min_scale, int, 0444);
-MODULE_PARM_DESC(min_scale, "Minimum scale percent (default 25)");
+MODULE_PARM_DESC(min_scale, "Minimum scale percent (1..70, default 25)");
 
 static int enabled = 1;
 module_param(enabled, int, 0444);
@@ -104,10 +106,9 @@ static struct ki_cluster ki_clusters[KI_MAX_CLUSTERS];
 static int ki_cluster_count;
 
 static struct delayed_work ki_work;
-static int ki_ready;
+static atomic_t ki_ready = ATOMIC_INIT(0);
 static int ki_last_temp_mc;
 static int ki_last_scale = 100;
-static int ki_last_update_jiffies;
 static DEFINE_MUTEX(ki_lock);
 static struct kobject *ki_kobj;
 
@@ -129,58 +130,99 @@ static int ki_is_cpu_zone_name(const char *type)
 	return 0;
 }
 
-static void ki_zone_add(struct thermal_zone_device *tz, const char *type)
+/*
+ * A registered thermal zone can be unregistered by its driver after init.
+ * thermal_zone_get_zone_by_name() does not take a device reference, so the
+ * module must pin every zone it keeps and drop the reference on exit.
+ * Returns 1 when a new zone was added, 0 otherwise.
+ */
+static int ki_zone_add(struct thermal_zone_device *tz, const char *type)
 {
-	if (!type || !ki_is_cpu_zone_name(type))
-		return;
-	if (ki_str_contains(type, "cpu_therm") || ki_str_contains(type, "cpu-therm"))
-		return;
-	if (ki_zone_count >= (int)ARRAY_SIZE(ki_zones))
-		return;
+	int i;
 
+	if (!tz || !type || !ki_is_cpu_zone_name(type))
+		return 0;
+	if (ki_str_contains(type, "cpu_therm") || ki_str_contains(type, "cpu-therm"))
+		return 0;
+	if (ki_zone_count >= (int)ARRAY_SIZE(ki_zones))
+		return 0;
+	for (i = 0; i < ki_zone_count; i++) {
+		if (ki_zones[i].tz == tz)
+			return 0;
+	}
+
+	get_device(&tz->device);
+	if (!device_is_registered(&tz->device)) {
+		put_device(&tz->device);
+		return 0;
+	}
 	ki_zones[ki_zone_count].tz = tz;
 	ki_zones[ki_zone_count].name = type;
 	ki_zones[ki_zone_count].passive_trip_mc = 0;
 	ki_zone_count++;
+	return 1;
 }
 
-static int ki_trip_cb(struct thermal_trip *trip, void *data)
+/*
+ * Use the exported trip getters rather than for_each_thermal_trip(): the
+ * latter requires tz->lock to be held and is easy to misuse in a module.
+ */
+static void ki_read_zone_trip(struct ki_zone *z)
 {
-	int *best = data;
+	struct thermal_trip trip;
+	int best = 0;
+	int i, num;
 
-	if (!trip || trip->type != THERMAL_TRIP_PASSIVE)
-		return 0;
-	if (trip->temperature < 50000 || trip->temperature > 130000)
-		return 0;
-	if (*best == 0 || trip->temperature < *best)
-		*best = trip->temperature;
-	return 0;
+	num = thermal_zone_get_num_trips(z->tz);
+	for (i = 0; i < num; i++) {
+		if (thermal_zone_get_trip(z->tz, i, &trip))
+			continue;
+		if (trip.type != THERMAL_TRIP_PASSIVE)
+			continue;
+		if (trip.temperature < 50000 || trip.temperature > 130000)
+			continue;
+		if (best == 0 || trip.temperature < best)
+			best = trip.temperature;
+	}
+	z->passive_trip_mc = best;
+}
+
+static void ki_try_add_zone(const char *name)
+{
+	struct thermal_zone_device *tz;
+
+	tz = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR_OR_NULL(tz))
+		return;
+	if (ki_zone_add(tz, thermal_zone_device_type(tz))) {
+		struct ki_zone *z = &ki_zones[ki_zone_count - 1];
+
+		ki_read_zone_trip(z);
+	}
 }
 
 static void ki_scan_known_zones(void)
 {
-	static const char * const patterns[] = {
-		"cpu-0-%d", "cpu-1-%d", "cpu-2-%d", "cpu-3-%d",
-		"cpu-0-0-%d", "cpu-0-1-%d", "cpu-1-0-%d", "cpu-1-1-%d",
-	};
-	int p, i;
+	char name[THERMAL_NAME_LENGTH];
+	int c, a, b;
 
-	for (p = 0; p < ARRAY_SIZE(patterns); p++) {
-		for (i = 0; i < 16; i++) {
-			char name[THERMAL_NAME_LENGTH];
-			struct thermal_zone_device *tz;
-
-			snprintf(name, sizeof(name), patterns[p], i);
-			tz = thermal_zone_get_zone_by_name(name);
-			if (IS_ERR_OR_NULL(tz))
-				continue;
-			ki_zone_add(tz, thermal_zone_device_type(tz));
-			if (ki_zone_count > 0 && ki_zone_count <= (int)ARRAY_SIZE(ki_zones)) {
-				int best = 0;
-				struct ki_zone *z = &ki_zones[ki_zone_count - 1];
-
-				for_each_thermal_trip(z->tz, ki_trip_cb, &best);
-				z->passive_trip_mc = best;
+	/*
+	 * Physical CPU zones are enumerable only by type name on this kernel.
+	 * Covers:
+	 *   cpu-0-0-0, cpu-0-1-0, ...   (SM8750 and many Snapdragon SoCs)
+	 *   cpu-1-2-1, cpu-2-0-0, ...   (cluster / CPU sub-sensor names)
+	 *   cpu-0-0, cpu-1-0           (older two-part names)
+	 *   cpu-0, cpu-1               (minimal fallbacks)
+	 */
+	for (c = 0; c < 4; c++) {
+		snprintf(name, sizeof(name), "cpu-%d", c);
+		ki_try_add_zone(name);
+		for (a = 0; a < 16; a++) {
+			snprintf(name, sizeof(name), "cpu-%d-%d", c, a);
+			ki_try_add_zone(name);
+			for (b = 0; b < 16; b++) {
+				snprintf(name, sizeof(name), "cpu-%d-%d-%d", c, a, b);
+				ki_try_add_zone(name);
 			}
 		}
 	}
@@ -336,21 +378,31 @@ static void ki_update_clusters(int temp_mc)
 {
 	int i;
 	int scale = ki_scale_from_temp(temp_mc);
-	unsigned int want, next;
+	unsigned int want, next, pmin, pmax;
 	int ret;
 
 	mutex_lock(&ki_lock);
 	for (i = 0; i < ki_cluster_count; i++) {
 		struct ki_cluster *c = &ki_clusters[i];
 
-		if (!c->active)
+		if (!c->active || !c->policy)
 			continue;
 		want = ki_freq_for_scale(c, scale);
 		next = ki_clamp_step(c, want);
+		/* cpufreq policy bounds can change with cooling/performance modes.
+		 * Zero means the policy is transiently offline; skip this round. */
+		pmin = READ_ONCE(c->policy->min);
+		pmax = READ_ONCE(c->policy->max);
+		if (pmin == 0 || pmax == 0 || pmin > pmax)
+			continue;
+		if (next < pmin)
+			next = pmin;
+		if (next > pmax)
+			next = pmax;
 		if (next == c->last_req)
 			continue;
 		ret = freq_qos_update_request(&c->qos_req, next);
-		if (ret == 0) {
+		if (ret >= 0) {
 			c->last_req = next;
 			if (debug)
 				pr_info("kernelink: cpu=%u temp=%d scale=%d freq=%u\n",
@@ -361,7 +413,6 @@ static void ki_update_clusters(int temp_mc)
 	}
 	ki_last_temp_mc = temp_mc;
 	ki_last_scale = scale;
-	ki_last_update_jiffies = jiffies;
 	mutex_unlock(&ki_lock);
 }
 
@@ -369,12 +420,27 @@ static void ki_work_fn(struct work_struct *work)
 {
 	int temp_mc;
 
-	if (!ki_ready || !enabled)
-		goto reschedule;
+	if (!atomic_read(&ki_ready) || !enabled)
+		return;
 	if (ki_read_temp_mc(&temp_mc) == 0)
 		ki_update_clusters(temp_mc);
-reschedule:
-	schedule_delayed_work(&ki_work, msecs_to_jiffies(interval_ms));
+	if (atomic_read(&ki_ready))
+		schedule_delayed_work(&ki_work, msecs_to_jiffies(interval_ms));
+}
+
+static void ki_remove_all_zones(void)
+{
+	int i;
+
+	mutex_lock(&ki_lock);
+	for (i = 0; i < ki_zone_count; i++) {
+		if (ki_zones[i].tz) {
+			put_device(&ki_zones[i].tz->device);
+			ki_zones[i].tz = NULL;
+		}
+	}
+	ki_zone_count = 0;
+	mutex_unlock(&ki_lock);
 }
 
 static void ki_remove_all_requests(void)
@@ -403,10 +469,17 @@ static ssize_t zone_list_show(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	int i, n = 0;
 
-	for (i = 0; i < ki_zone_count && n < PAGE_SIZE - 64; i++)
+	mutex_lock(&ki_lock);
+	for (i = 0; i < ki_zone_count && n < PAGE_SIZE - 80; i++) {
+		int temp = -1;
+
+		if (thermal_zone_get_temp(ki_zones[i].tz, &temp))
+			temp = -1;
 		n += scnprintf(buf + n, PAGE_SIZE - n, "%s: temp=%d trip=%d\n",
-			       ki_zones[i].name, ki_last_temp_mc,
+			       ki_zones[i].name, temp,
 			       ki_zones[i].passive_trip_mc);
+	}
+	mutex_unlock(&ki_lock);
 	return n;
 }
 
@@ -436,7 +509,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 	mutex_lock(&ki_lock);
 	n = scnprintf(buf, PAGE_SIZE,
 		      "ready=%d enabled=%d temp_mc=%d scale=%d clusters=%d zones=%d\n",
-		      ki_ready, enabled, ki_last_temp_mc, ki_last_scale,
+		      atomic_read(&ki_ready), enabled, ki_last_temp_mc, ki_last_scale,
 		      ki_cluster_count, ki_zone_count);
 	mutex_unlock(&ki_lock);
 	return n;
@@ -487,8 +560,10 @@ static int __init kernelink_init(void)
 		max_step_pct = 100;
 	if (min_scale < 1)
 		min_scale = 1;
-	if (min_scale > 100)
-		min_scale = 100;
+	/* Above the 70% mid-point the target->wall segment would increase
+	 * frequency as temperature rises; cap it so output stays monotonic. */
+	if (min_scale > KI_MAX_MIN_SCALE)
+		min_scale = KI_MAX_MIN_SCALE;
 	if (startup_delay_ms < 0)
 		startup_delay_ms = 0;
 	if (startup_delay_ms > 120000)
@@ -505,6 +580,7 @@ static int __init kernelink_init(void)
 	if (ki_cluster_count == 0) {
 		pr_err("kernelink: no usable cpufreq policy found\n");
 		ki_remove_all_requests();
+		ki_remove_all_zones();
 		return -ENODEV;
 	}
 
@@ -516,26 +592,28 @@ static int __init kernelink_init(void)
 		ki_kobj = NULL;
 	}
 
-	ki_ready = 1;
+	atomic_set(&ki_ready, 1);
 	ret = 0;
-	pr_info("kernelink: loaded v0.1.0-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	pr_info("kernelink: loaded v0.1.0-alpha2 wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
-	schedule_delayed_work(&ki_work, msecs_to_jiffies(startup_delay_ms + interval_ms));
+	if (enabled)
+		schedule_delayed_work(&ki_work, msecs_to_jiffies(startup_delay_ms + interval_ms));
 	return ret;
 }
 
 static void __exit kernelink_exit(void)
 {
-	ki_ready = 0;
+	atomic_set(&ki_ready, 0);
 	cancel_delayed_work_sync(&ki_work);
-	ki_remove_all_requests();
 	if (ki_kobj) {
 		sysfs_remove_group(ki_kobj, &ki_attr_group);
 		kobject_put(ki_kobj);
 		ki_kobj = NULL;
 	}
+	ki_remove_all_requests();
+	ki_remove_all_zones();
 	pr_info("kernelink: unloaded, freq_qos requests released\n");
 }
 
@@ -545,4 +623,4 @@ module_exit(kernelink_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DSH, humanquark");
 MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
-MODULE_VERSION("0.1.0-alpha");
+MODULE_VERSION("0.1.0-alpha2");

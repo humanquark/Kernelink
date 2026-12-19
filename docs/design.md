@@ -1,6 +1,8 @@
 # KernelInk 设计说明
 
-当前发布：`0.1.0-alpha`。
+当前发布：`0.1.0-alpha2`。
+
+加载阶段：`service.sh`（late_start）自动加载；`post-fs-data.sh` 只保留为空操作。
 
 ## 目标
 
@@ -25,7 +27,7 @@
 - `knee_margin_c=8`：82℃ 以下请求满频
 - `interval_ms=100`
 - `max_step_pct=15`
-- `min_scale=25`
+- `min_scale=25`（alpha2 起限制在 1..70，保证温度映射单调）
 - `startup_delay_ms=30000`
 
 温度映射：

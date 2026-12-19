@@ -1,6 +1,6 @@
-# KernelInk 内核态 CPU 温控 (0.1.0-alpha)
+# KernelInk 内核态 CPU 温控 (0.1.0-alpha2)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.1.0-alpha。
+KernelInk 是一个内核态 CPU 温控调节器 0.1.0-alpha2。
 
 目标：
 
@@ -10,6 +10,14 @@ KernelInk 是一个内核态 CPU 温控调节器 0.1.0-alpha。
 - 模块卸载自动释放所有 freq_qos 请求。
 
 当前版本仅验证 OnePlus Ace 6 / SM8750（内核 6.6.118）接口路径。
+
+## 自动加载与启动保护
+
+- `post-fs-data.sh` 为空操作，不在早期启动阶段 `insmod`。
+- `service.sh` 在 `late_start` 中等待 thermal/cpufreq sysfs 就绪后再加载。
+- 加载前写入 `.load_state` 的 `pending` 标记；`insmod` 返回后才写入 `ok`。
+- 如果内核在模块 init 阶段崩溃，下次启动看到 `pending` 会改为 `blocked` 并跳过自动加载，避免无限启动循环。
+- 需要重试时删除模块目录中的 `.load_state` 后重启；更新到新版本时旧版本的 blocked 状态不会被沿用。
 
 ## 编译
 
@@ -23,6 +31,8 @@ make -C kernel KDIR=/path/to/android_kernel_oneplus_sm8750 ARCH=arm64 LLVM=1
 insmod kernelink.ko wall_c=95
 rmmod kernelink
 ```
+
+自动加载由 `service.sh` 在 late_start 阶段执行。`post-fs-data.sh` 不再加载内核模块，避免早期 init 崩溃直接造成启动循环。
 
 ## 安全边界
 
@@ -38,3 +48,18 @@ rmmod kernelink
 - 每个 cpufreq policy 独立维护 `FREQ_QOS_MAX` 请求，卸载时在锁保护下移除；
 - 保持无 trip/governor/hotplug/PMIC 修改的安全边界；
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
+
+
+## 0.1.0-alpha2 bug 修复
+
+- 修复 `freq_qos_update_request()` 返回值判断：返回 `1` 表示成功应用但约束发生变化，之前被误判为失败，导致重复请求和警告。
+- 修复热区对象生命周期：模块持有的 CPU thermal zone 现在通过 `get_device()` 固定引用，退出时 `put_device()`；避免热区动态注销后的 UAF。
+- 修复 trip 读取：改用需要锁的导出接口 `thermal_zone_get_trip()`，不再无锁调用要求持有 `tz->lock` 的 `for_each_thermal_trip()`。
+- 修复延迟工作退出竞态：使用原子 ready 标志；模块退出后工作函数不再重新排队。
+- 扩大 CPU 温区发现范围：覆盖目标 OnePlus Ace 6/SM8750 的 `cpu-0-2-0`、`cpu-1-2-0`、`cpu-1-3-0`、`cpu-2-0-0` 等命名，不再只覆盖前两个子传感器。
+- 修复温区添加失败/达到容量时错误读取上一温区 trip 的问题，并按 thermal_zone 设备去重。
+- 修复 `min_scale` 大于 70 时温度到频率映射反向的问题，cap 到 70%。
+- 初始化失败时释放已添加的温区和 freq_qos 请求。
+- 每次控制按当前 `cpufreq_policy` 的 min/max 再次夹紧，避免系统 cooling/性能模式改变 policy 范围后送出越界请求。
+- `/sys/kernel/kernelink/zones` 现在显示每个 CPU 温区的实时温度，而不是只显示全局最高温。
+- 增加预热区/cpufreq 就绪等待与启动保护：模块加载移到 `service.sh`；`insmod` 期间写 `pending`，init 崩溃后下次启动自动阻止再次加载。恢复方式：删除模块目录中的 `.load_state` 后重启。
