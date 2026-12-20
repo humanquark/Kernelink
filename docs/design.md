@@ -1,6 +1,6 @@
 # KernelInk 设计说明
 
-当前发布：`0.3.0-alpha`。
+当前发布：`0.3.1-alpha`。
 
 加载阶段：`service.sh`（late_start）自动加载；`post-fs-data.sh` 只保留为空操作。
 

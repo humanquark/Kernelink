@@ -757,7 +757,7 @@ static int __init kernelink_init(void)
 
 	atomic_set(&ki_ready, 1);
 	ret = 0;
-	pr_info("kernelink: loaded v0.3.0-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	pr_info("kernelink: loaded v0.3.1-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
@@ -791,4 +791,4 @@ module_exit(kernelink_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DSH, humanquark");
 MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
-MODULE_VERSION("0.3.0-alpha");
+MODULE_VERSION("0.3.1-alpha");

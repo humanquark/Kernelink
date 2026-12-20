@@ -1,10 +1,20 @@
 #!/system/bin/sh
-# KernelInk late-boot loader with a minimal boot-loop guard.
+# KernelInk boot loader, boot-loop/forced-reboot guard and safe mode.
 #
-# The module is loaded from service.sh (late_start), not post-fs-data, so a
-# failed init does not run before Android has a chance to boot.  A pending
-# marker is kept only while insmod is executing.  If the kernel panics during
-# module init, the next boot sees "pending" and refuses to auto-load again.
+# Normal boot:
+#   - detect previous incomplete init (.load_state pending) or rapid boots
+#   - detect kernel panic/watchdog/forced-reboot boot reason with a recent load
+#   - otherwise load the kernel module normally
+#
+# Detection:
+#   - mark bootloop_detected and safe_next
+#   - append the requested marker to the KernelSU module card name
+#   - skip all module functions until safe mode is explicitly disabled
+#
+# Safe mode can be toggled by the WebUI:
+#   safe_next present  -> skip loading on next boot (safe mode)
+#   safe_next absent   -> one guarded recovery attempt; safe_next is re-armed
+#                        while insmod runs so a crash returns to safe mode.
 
 PATH=/system/bin:/system/xbin:/vendor/bin:/odm/bin:$PATH
 export PATH
@@ -14,19 +24,92 @@ case "$0" in
   */*) MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd) || MODDIR=$(pwd) ;;
   *) MODDIR=$(pwd) ;;
 esac
+
 SYS=${TW_SYS:-/sys}
 KO="$MODDIR/kernel/kernelink.ko"
 _REL=$(uname -r 2>/dev/null)
 if [ -n "$_REL" ] && [ -r "$MODDIR/kernel/$_REL/kernelink.ko" ]; then
     KO="$MODDIR/kernel/$_REL/kernelink.ko"
 fi
+
 STATE="$MODDIR/.load_state"
+HISTORY="$MODDIR/boot_history"
+DETECTED="$MODDIR/bootloop_detected"
+SAFE_NEXT="$MODDIR/safe_next"
 LOG="$MODDIR/load.log"
-VER=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+MODPROP="$MODDIR/module.prop"
+MARK='［Bootloop detected］'
+BOOT_WINDOW=600
+BOOT_LIMIT=3
+VER=$(sed -n 's/^version=//p' "$MODPROP" 2>/dev/null | head -n1)
 [ -n "$VER" ] || VER=unknown
 
 log_now() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG" 2>/dev/null
+}
+
+set_card_marker() {
+    [ -f "$MODPROP" ] || return 0
+    grep -qF "$MARK" "$MODPROP" 2>/dev/null && return 0
+    sed "s/^name=.*/& $MARK/" "$MODPROP" > "$MODPROP.tmp" 2>/dev/null || return 0
+    mv -f "$MODPROP.tmp" "$MODPROP" 2>/dev/null
+}
+
+clear_card_marker() {
+    [ -f "$MODPROP" ] || return 0
+    grep -qF "$MARK" "$MODPROP" 2>/dev/null || return 0
+    sed "s/ $MARK//" "$MODPROP" > "$MODPROP.tmp" 2>/dev/null || return 0
+    mv -f "$MODPROP.tmp" "$MODPROP" 2>/dev/null
+}
+
+mark_detected() {
+    _why=$1
+    printf '1\n' > "$DETECTED" 2>/dev/null
+    printf '1\n' > "$SAFE_NEXT" 2>/dev/null
+    set_card_marker
+    rmmod kernelink 2>/dev/null
+    log_now "BOOTLOOP/forced reboot detected: $_why; all module functions disabled; safe mode enabled"
+}
+
+_now=$(date +%s 2>/dev/null)
+case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+_bootid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+[ -n "$_bootid" ] || _bootid="boot-$_now"
+
+_bootreason=""
+if command -v getprop >/dev/null 2>&1; then
+    _bootreason=$(getprop ro.boot.bootreason 2>/dev/null)
+    [ -n "$_bootreason" ] || _bootreason=$(getprop ro.boot.boot_reason 2>/dev/null)
+fi
+_bootreason=$(printf '%s' "$_bootreason" | tr 'A-Z' 'a-z')
+
+prune_history() {
+    [ -f "$HISTORY" ] || return 0
+    _cut=$(( _now - BOOT_WINDOW ))
+    : > "$HISTORY.tmp" 2>/dev/null
+    while IFS=' ' read -r _ts _bid; do
+        [ -n "$_ts" ] || continue
+        case "$_ts" in ''|*[!0-9]*) continue ;; esac
+        if [ "$_now" = 0 ] || [ "$_ts" -ge "$_cut" ]; then
+            printf '%s %s\n' "$_ts" "$_bid" >> "$HISTORY.tmp" 2>/dev/null
+        fi
+    done < "$HISTORY"
+    mv -f "$HISTORY.tmp" "$HISTORY" 2>/dev/null
+}
+
+history_count() {
+    if [ -f "$HISTORY" ]; then
+        wc -l < "$HISTORY" 2>/dev/null
+    else
+        echo 0
+    fi
+}
+
+append_history() {
+    if grep -q " $_bootid$" "$HISTORY" 2>/dev/null; then
+        return 0
+    fi
+    printf '%s %s\n' "$_now" "$_bootid" >> "$HISTORY" 2>/dev/null
 }
 
 mkdir -p "$MODDIR" 2>/dev/null
@@ -35,19 +118,63 @@ if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 32768 ]; the
     : > "$LOG" 2>/dev/null
 fi
 
-_state=""
-[ -f "$STATE" ] && IFS= read -r _state < "$STATE" 2>/dev/null
-case "$_state" in
-    "$VER":pending)
-        printf '%s:blocked\n' "$VER" > "$STATE" 2>/dev/null
-        log_now "previous load attempt was not confirmed; blocked auto-load (delete $STATE and reboot to retry)"
-        exit 0
-        ;;
-    "$VER":blocked)
-        log_now "auto-load is blocked (delete $STATE and reboot to retry)"
-        exit 0
-        ;;
+_detected=0
+[ -e "$DETECTED" ] && _detected=1
+_safe=0
+[ -e "$SAFE_NEXT" ] && _safe=1
+
+_ls=""
+[ -f "$STATE" ] && IFS= read -r _ls < "$STATE" 2>/dev/null
+_pending=0
+case "$_ls" in
+    "$VER":pending|"$VER":blocked) _pending=1 ;;
 esac
+
+_retry=0
+if [ "$_detected" = 0 ]; then
+    if [ "$_pending" = 1 ]; then
+        mark_detected "previous module init did not complete"
+        exit 0
+    fi
+
+    prune_history
+    _count=$(history_count)
+    _count=${_count:-0}
+    case "$_count" in ''|*[!0-9]*) _count=0 ;; esac
+
+    if [ -n "$_bootreason" ] && [ "$_count" -gt 0 ]; then
+        case "$_bootreason" in
+            *panic*|*watchdog*|*oops*|*hard_reset*|*hardreset*|*force*)
+                mark_detected "boot reason=$_bootreason"
+                exit 0
+                ;;
+        esac
+    fi
+
+    if [ "$_count" -ge "$BOOT_LIMIT" ]; then
+        mark_detected "rapid boot count=$_count"
+        exit 0
+    fi
+
+    if [ "$_safe" = 1 ]; then
+        mark_detected "safe_next requested"
+        exit 0
+    fi
+else
+    if [ "$_safe" = 1 ]; then
+        set_card_marker
+        rmmod kernelink 2>/dev/null
+        log_now "safe mode active; skipping all module functions"
+        exit 0
+    fi
+
+    # The user explicitly disabled safe mode. Give one guarded recovery
+    # attempt, but re-arm safe mode before insmod so a crash returns to safe.
+    _retry=1
+    rm -f "$STATE" 2>/dev/null
+    printf '1\n' > "$SAFE_NEXT" 2>/dev/null
+    log_now "safe mode disabled; one guarded recovery attempt"
+fi
 
 if [ ! -r "$KO" ]; then
     printf '%s:failed\n' "$VER" > "$STATE" 2>/dev/null
@@ -140,6 +267,16 @@ if [ "$_rc" -ne 0 ]; then
     log_now "insmod failed rc=$_rc; will retry next boot"
     exit 0
 fi
+
 printf '%s:ok\n' "$VER" > "$STATE" 2>/dev/null
-log_now "kernelink loaded"
+clear_card_marker
+if [ "$_retry" = 1 ]; then
+    rm -f "$DETECTED" "$SAFE_NEXT" 2>/dev/null
+    : > "$HISTORY" 2>/dev/null
+    append_history
+    log_now "kernelink recovered; bootloop marker cleared"
+else
+    append_history
+    log_now "kernelink loaded"
+fi
 exit 0

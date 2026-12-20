@@ -173,6 +173,22 @@
     color:#a9c9e8;font-family:ui-monospace,SFMono-Regular,Consolas,"Noto Sans Mono",monospace;font-size:10px;line-height:1.65;
     white-space:pre-wrap;word-break:break-word;max-height:310px;overflow:auto;
   }
+  .safe-panel{display:none;padding:22px 18px 20px}
+  .safe-panel.show{display:block}
+  .safe-panel h2{font-size:20px;line-height:1.35;margin:10px 0 8px;color:#ffd08a;letter-spacing:.2px}
+  .safe-panel p{font-size:12px;line-height:1.75;color:var(--muted);margin:0 0 16px}
+  .safe-toggle{
+    width:100%;appearance:none;border:1px solid rgba(255,191,92,.38);border-radius:15px;padding:14px 16px;
+    background:linear-gradient(135deg,rgba(80,54,15,.58),rgba(26,20,12,.62));color:#ffe6bc;
+    font:inherit;font-size:13px;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;
+    box-shadow:inset 0 1px 0 rgba(255,230,180,.12);
+  }
+  .safe-toggle:after{content:"已启用";font-size:10px;color:#ffd08a;border:1px solid rgba(255,208,138,.3);border-radius:99px;padding:4px 8px}
+  .safe-toggle.off{border-color:rgba(129,203,255,.22);background:rgba(12,30,54,.48);color:var(--muted)}
+  .safe-toggle.off:after{content:"已停用";color:var(--muted);border-color:rgba(129,203,255,.18)}
+  .safe-toggle:disabled{opacity:.5;cursor:default}
+  .safe-note{font-size:10px;line-height:1.65;color:var(--faint);margin-top:10px}
+  body.guard .hero,body.guard .control,body.guard .clusters,body.guard .diag,body.guard .foot,body.guard #errbox{display:none!important}
   .foot{display:flex;justify-content:space-between;gap:12px;color:var(--faint);font-size:9.5px;padding:2px 3px}
   #errbox{display:none;margin:0 0 12px;padding:11px 14px;border-radius:14px;border:1px solid rgba(255,104,126,.3);background:rgba(87,18,34,.32);color:#ffc2cc;font-size:11px;line-height:1.6}
   @media (max-width:340px){
@@ -195,13 +211,22 @@
       <span class="mark" aria-hidden="true"></span>
       <div>
         <h1>KERNELINK</h1>
-        <p>内核态 CPU 温控 · v0.3.0-alpha</p>
+        <p>内核态 CPU 温控 · v0.3.1-alpha</p>
       </div>
     </div>
     <div class="status" id="statusPill"><i></i><span id="statusText">连接中</span></div>
   </header>
 
   <div id="errbox" role="alert"></div>
+
+  <section class="glass safe-panel" id="safePanel" aria-label="启动保护">
+    <div class="eyebrow" style="color:#ffd08a">BOOT SAFETY</div>
+    <h2>［Bootloop detected］</h2>
+    <p>检测到启动循环或强制重启。KernelInk 已停用所有模块功能，避免继续重启。</p>
+    <button class="safe-toggle" id="safeToggle" type="button">下次启动时使用安全模式</button>
+    <div class="safe-note" id="safeState"></div>
+    <div class="safe-note">停用后，下次启动会再尝试加载一次；如果再次异常，会自动回到安全模式。</div>
+  </section>
 
   <section class="glass hero" aria-label="CPU 温度">
     <div class="hero-head">
@@ -469,8 +494,73 @@
     e.textContent = '';
   }
 
+  var guardBusy = false;
+  var safeModeActive = false;
+  var safeNext = false;
+  var safeBusy = false;
+
+  function showGuard(safe) {
+    safeModeActive = true;
+    document.body.classList.add('guard');
+    $('safePanel').classList.add('show');
+    $('statusPill').className = 'status bad';
+    $('statusText').textContent = '安全模式';
+    $('safeToggle').classList.toggle('off', !safe);
+    $('safeState').textContent = safe ? '当前：下次启动将使用安全模式' : '当前：下次启动将尝试恢复';
+  }
+  function hideGuard() {
+    safeModeActive = false;
+    document.body.classList.remove('guard');
+    $('safePanel').classList.remove('show');
+  }
+  function refreshGuard() {
+    if (guardBusy) return;
+    guardBusy = true;
+    exec('d=0; [ -e "' + DIR + '/bootloop_detected" ] && d=1; s=0; [ -e "' + DIR + '/safe_next" ] && s=1; echo detected=$d; echo safe_next=$s', 5000)
+      .then(function(out){
+        guardBusy = false;
+        var d = kv(String(out || '').replace(/\n/g, ' '));
+        var det = Number(d.detected) === 1;
+        safeNext = Number(d.safe_next) === 1;
+        if (det) {
+          showGuard(safeNext);
+        } else {
+          if (safeModeActive) hideGuard();
+          refresh();
+        }
+      }, function(){
+        guardBusy = false;
+        if (!safeModeActive) refresh();
+      });
+  }
+  function toggleSafe() {
+    if (safeBusy) return;
+    safeBusy = true;
+    $('safeToggle').disabled = true;
+    var cmd;
+    if (safeNext) {
+      cmd = 'rm -f "' + DIR + '/safe_next" "' + DIR + '/.load_state" "' + DIR + '/boot_history"';
+    } else {
+      cmd = 'printf "1\\n" > "' + DIR + '/safe_next"';
+    }
+    exec(cmd, 5000).then(function(){
+      safeBusy = false;
+      $('safeToggle').disabled = false;
+      safeNext = !safeNext;
+      showGuard(safeNext);
+      refreshGuard();
+      toast(safeNext ? '下次启动将使用安全模式' : '下次启动将尝试恢复');
+    }, function(err){
+      safeBusy = false;
+      $('safeToggle').disabled = false;
+      toast('保存安全模式失败');
+      showErr('保存安全模式失败：' + (err && err.message ? err.message : '请检查模块目录权限'));
+    });
+  }
+
   var pollBusy = false;
   function refresh() {
+    if (safeModeActive) return;
     if (pollBusy) return;
     pollBusy = true;
     Promise.all([
@@ -554,10 +644,11 @@
     }
   });
 
+  $('safeToggle').addEventListener('click', toggleSafe);
   try { if (window.ksu.enableEdgeToEdge) window.ksu.enableEdgeToEdge(true); } catch(e) {}
   showWall(95);
-  refresh();
-  setInterval(function(){ if (!document.hidden) refresh(); }, 2200);
+  refreshGuard();
+  setInterval(function(){ if (!document.hidden) refreshGuard(); }, 2200);
 })();
 </script>
 </body>

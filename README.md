@@ -1,6 +1,6 @@
-# KernelInk 内核态 CPU 温控 (0.3.0-alpha)
+# KernelInk 内核态 CPU 温控 (0.3.1-alpha)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.3.0-alpha。
+KernelInk 是一个内核态 CPU 温控调节器 0.3.1-alpha。
 
 目标：
 
@@ -41,6 +41,18 @@ WebUI 通过 KernelSU / SukiSU 的 `webroot` 自动识别。
 - 当前详细执行清单见 [docs/compat-6.6-6.12-plan.md](docs/compat-6.6-6.12-plan.md)。
 - **仍需按内核分别构建，不存在单一全机型 `.ko`。**
 
+## 启动循环与安全模式
+
+- 检测条件：
+  - 上一轮 `insmod` 没有完成（`.load_state` 为 pending）；
+  - 10 分钟内累计 3 次成功加载后的快速重启；
+  - 最近有加载记录且 boot reason 包含 panic/watchdog/oops/hard_reset。
+- 触发后 `service.sh` 在加载内核模块前退出，并写入 `bootloop_detected` / `safe_next`；
+- 同步修改 `module.prop` 的 `name`，追加 `［Bootloop detected］`；
+- 普通 WebUI 功能全部隐藏，仅显示“下次启动时使用安全模式”按钮；
+- 该按钮可切换安全模式开关。停用后下次启动尝试一次加载；如果失败，自动回到安全模式并重新显示卡面标记；
+- 成功恢复时清除标记、历史和控制状态。
+
 ## 编译
 
 ```sh
@@ -71,6 +83,23 @@ rmmod kernelink
 - 保持无 trip/governor/hotplug/PMIC 修改的安全边界；
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
 
+
+## 0.3.1-alpha
+
+- 增加启动循环/强制重启检测：
+  - 模块 init 未完成（.load_state pending）立即进入安全模式；
+  - 10 分钟内 3 次快速启动（成功加载记录）进入安全模式；
+  - boot reason 为 panic/watchdog/oops/hard_reset 且最近有加载记录时进入安全模式。
+- 检测触发时：
+  - 在 KernelSU 模块卡面名称追加 `［Bootloop detected］`；
+  - 停止加载内核模块、温区扫描和其他功能；
+  - WebUI 隐藏全部普通功能，仅保留“下次启动时使用安全模式”按钮。
+- 安全模式按钮可切换启用/停用；停用后下次启动仅尝试一次恢复，失败会重新回到安全模式。
+- 安全模式状态保存在模块目录：
+  - `bootloop_detected`
+  - `safe_next`
+  - `boot_history`
+- 新增 `tests/test-bootguard.sh` 回归测试。
 
 ## 0.3.0-alpha
 

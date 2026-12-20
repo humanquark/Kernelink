@@ -4,7 +4,7 @@
 >
 > 状态：执行中。每完成一项在本文件打勾；设备验证项需要对应内核源码和真机。
 >
-> 执行版本：`0.3.0-alpha`（基线 `0.2.0-alpha`）。
+> 执行版本：`0.3.1-alpha`（基线 `0.2.0-alpha`）。
 
 ## 当前执行状态（0.3.0-alpha）
 
@@ -16,6 +16,9 @@
   cpufreq policy 通知器、离线/0 值/热区失败处理已完成；6.12 生命周期真机待测。
 - Phase 4：单内核构建脚本、`uname -r` 制品选择、构建矩阵文档已完成；多机型
   正式产物和逐产物验证待补。
+- Phase 5：启动循环/强制重启检测、卡面标记、安全模式和 WebUI 安全开关已完成；
+  自动化测试覆盖 init pending、快速启动计数、panic boot reason、安全开关与恢复。
+  真机 panic/watchdog/hard_reset 路径待验证。
 
 ## 目标
 
@@ -104,3 +107,17 @@
 - Android GKI KMI 可能限制符号；需对每个目标内核检查 `Module.symvers`。
 - 同名温区：`thermal_zone_get_zone_by_name()` 对同名类型返回 `-EEXIST`；profile/扫描需标记。
 - 模块签名、vermagic、modversions 必须匹配；不同内核不能共用 `.ko`。
+
+
+## Phase 5：启动循环 / 强制重启检测与安全模式
+
+- [x] `.load_state pending` 检测未完成的模块 init。
+- [x] 10 分钟内 3 次快速启动历史检测。
+- [x] boot reason panic/watchdog/oops/hard_reset 检测。
+- [x] 检测时在 `module.prop` 的 `name` 追加 `［Bootloop detected］`。
+- [x] 检测时跳过所有模块功能，不加载内核模块。
+- [x] WebUI 隐藏普通功能，只显示“下次启动时使用安全模式”按钮。
+- [x] 按钮可切换安全模式；停用后下一轮尝试一次恢复，失败自动回到安全模式。
+- [x] 成功恢复时清除标记、历史和控制状态。
+- [x] 新增 `tests/test-bootguard.sh` 回归测试。
+- [ ] 真机验证 init panic、watchdog、hard_reset 和人工重启路径。
