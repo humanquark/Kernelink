@@ -101,4 +101,13 @@ run_boot
 assert_no_insmod
 assert_file "$TMP/mod/bootloop_detected"
 
+# 8. failed insmod records load_error but does not trigger bootloop safe mode
+rm -f "$TMP/mod/bootloop_detected" "$TMP/mod/safe_next" "$TMP/mod/.load_state" "$TMP/mod/boot_history" "$TMP/mod/load_error.txt"
+INSMOD_RC=1
+run_boot
+INSMOD_RC=0
+assert_file "$TMP/mod/load_error.txt"
+grep -q 'insmod failed rc=1' "$TMP/mod/load_error.txt" || fail "load_error content missing"
+assert_no_file "$TMP/mod/bootloop_detected"
+
 echo "bootguard tests: ok"

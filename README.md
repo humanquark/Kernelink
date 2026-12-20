@@ -1,6 +1,6 @@
-# KernelInk 内核态 CPU 温控 (0.3.1-alpha)
+# KernelInk 内核态 CPU 温控 (0.3.2-alpha)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.3.1-alpha。
+KernelInk 是一个内核态 CPU 温控调节器 0.3.2-alpha。
 
 目标：
 
@@ -13,7 +13,7 @@ KernelInk 是一个内核态 CPU 温控调节器 0.3.1-alpha。
 
 ## KSU WebUI
 
-`webroot/index.html` 提供独立的黑色/蓝色液态玻璃界面：
+`webroot/index.html` 提供独立的 MIUIX 风格低饱和黑色界面：
 
 - 温度墙滑块（70–105℃，写入 `/sys/kernel/kernelink/wall_c`，并保存到 `wall.conf` 供下次启动加载）；
 - 当前 CPU 结温、目标/满频阈值、当前输出；
@@ -32,13 +32,17 @@ WebUI 通过 KernelSU / SukiSU 的 `webroot` 自动识别。
 
 ## 6.6 / 6.12 兼容性
 
-- 源码通过 `LINUX_VERSION_CODE` 适配两套 thermal API：
-  - 6.6：`thermal_zone_get_num_trips()` / `thermal_zone_get_trip()`
-  - 6.10+（含 6.12）：`thermal_zone_for_each_trip()`
-  - 统一使用 `thermal_zone_device(tz)`，不直接访问 `struct thermal_zone_device` 内部字段。
+- 源码通过 `LINUX_VERSION_CODE` 适配 thermal API：
+  - 5.x：公开 `struct thermal_zone_device`，使用 `&tz->device`；没有公开 trip getter 时关闭 trip 诊断；
+  - 6.6–6.9：公开结构，使用 `thermal_zone_get_num_trips()` / `thermal_zone_get_trip()`；
+  - 6.10+（含 6.12）：不透明结构，使用 `thermal_zone_device(tz)`；trip 使用 `thermal_zone_for_each_trip()`。
+  - 6.6 GKI 不导出 `thermal_zone_device`，因此 6.6 构建不能调用该函数；构建时使用 GKI KMI 脚本检查。
 - 可按目标内核构建，产物通过 `scripts/build-kernel.sh` 输出到 `dist/kernel/<kernelrelease>/kernelink.ko`；`service.sh` 优先加载与 `uname -r` 匹配的产物。
 - 各厂商温区命名由 `scripts/discover-zones.sh` 扫描，并通过 `zones=` 传给模块；可用 `profiles/` 或 `zone_profile` 覆盖。
 - 当前详细执行清单见 [docs/compat-6.6-6.12-plan.md](docs/compat-6.6-6.12-plan.md)。
+- 5.x 内核：使用公开 `struct thermal_zone_device.device`，不调用 6.6/6.12 才有的 trip 图接口；
+  5.10/5.15 上游源码已做对象编译验证，目标厂商 5.x 内核仍需按实际内核树构建。
+- 6.6 GKI 设备：模块不得引用非 KMI 符号 `thermal_zone_device`，6.6 构建已改为直接访问热区结构。
 - **仍需按内核分别构建，不存在单一全机型 `.ko`。**
 
 ## 启动循环与安全模式
@@ -84,6 +88,21 @@ rmmod kernelink
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
 
 
+## 0.3.2-alpha
+
+- 修复 6.6 GKI 设备上的 `Unknown symbol thermal_zone_device`：
+  - 6.6/5.x 使用公开 `struct thermal_zone_device` 的 `device` 字段；
+  - 6.10+ 才使用 `thermal_zone_device(tz)` 导出函数；
+  - 新增 `KERNELINK_USE_LEGACY_ZONE_STRUCT` 编译覆盖。
+- 移除对 `thermal_zone_device_type` 的依赖，温区名称保存为固定长度字符串，5.x 可编译。
+- 5.x 不提供公开 trip getter 时自动关闭 trip 诊断（`KERNELINK_TRIP_API=0`），控制逻辑不依赖 trip。
+- 修复 `ki_zone_add()` 中 `ki_zone_count++` 被重复执行导致温区计数翻倍的严重问题。
+- 新增 `scripts/check-kmi.py`，构建时检查 `.ko` 未定义符号是否全部属于 GKI KMI。
+- 新增加载失败诊断：`load_error.txt`、`load.log`、`.load_state`、启动保护状态进入 WebUI 诊断。
+- WebUI 读取状态失败时显示具体 `insmod`/KMI 错误，不再只显示“无法读取状态”。
+- 6.6 GKI KMI 检查通过；5.10/5.15 上游对象编译通过；6.12 最小内核编译通过。
+- WebUI 改为 MIUIX 风格：纯黑背景、深灰卡片、低饱和蓝色强调、取消透明玻璃高光和强发光；保留温度墙滑块、集群、诊断与安全模式按钮。
+
 ## 0.3.1-alpha
 
 - 增加启动循环/强制重启检测：
@@ -113,7 +132,7 @@ rmmod kernelink
 
 ## 0.2.0-alpha
 
-- 新增 KSU WebUI（黑色/蓝色液态玻璃，精简布局）：温度墙滑块、集群状态、诊断数据。
+- 新增 KSU WebUI（早期黑色/蓝色液态玻璃布局）：温度墙滑块、集群状态、诊断数据。
 - 新增可写 sysfs `/sys/kernel/kernelink/wall_c`，运行时调整温度墙并持久化到 `wall.conf`；启动时由 `service.sh` 读取。
 - `status` 增加 `wall_c`、`target_mc`、`knee_mc`、`interval_ms`，供 WebUI 实时展示。
 - 模块加载仍由 `service.sh` 完成并保留启动失败保护。

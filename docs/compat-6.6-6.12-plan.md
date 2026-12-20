@@ -4,7 +4,7 @@
 >
 > 状态：执行中。每完成一项在本文件打勾；设备验证项需要对应内核源码和真机。
 >
-> 执行版本：`0.3.1-alpha`（基线 `0.2.0-alpha`）。
+> 执行版本：`0.3.2-alpha`（基线 `0.2.0-alpha`）。
 
 ## 当前执行状态（0.3.0-alpha）
 
@@ -121,3 +121,25 @@
 - [x] 成功恢复时清除标记、历史和控制状态。
 - [x] 新增 `tests/test-bootguard.sh` 回归测试。
 - [ ] 真机验证 init panic、watchdog、hard_reset 和人工重启路径。
+
+
+## Phase 6：0.3.1 GKI KMI 热修复
+
+- [x] 6.6 使用公开热区结构 `device` 字段，避免非 KMI 符号 `thermal_zone_device`。
+- [x] 6.10+ 继续使用 `thermal_zone_device()`。
+- [x] 移除 `thermal_zone_device_type` 依赖，温区名称使用固定长度缓冲区。
+- [x] 增加 `scripts/check-kmi.py` 并在构建时检查 GKI KMI。
+- [x] 修复 `ki_zone_count++` 重复递增。
+- [x] 增加 `load_error.txt` 和 WebUI 加载失败原因。
+- [x] 6.6 目标内核构建 + GKI KMI 检查通过。
+- [ ] 真机 6.6 GKI 安装/加载/重启复测。
+
+## Phase 7：5.x 内核兼容
+
+- [x] 5.x 使用公开 `struct thermal_zone_device.device`，不引用 `thermal_zone_device()` 函数。
+- [x] 5.x 没有公开 trip getter 时关闭 trip 读取，不引用 `thermal_zone_get_num_trips`/`thermal_zone_get_trip`。
+- [x] 5.x 不引用 `thermal_zone_get_num_trips`/`thermal_zone_get_trip`/`thermal_zone_for_each_trip`。
+- [x] 5.x 不引用 `thermal_zone_device_type`。
+- [x] 5.10/5.15 上游源码对象编译通过。
+- [ ] 目标厂商 5.x 内核树构建和 KMI 检查。
+- [ ] 5.x 真机加载和控制验证。

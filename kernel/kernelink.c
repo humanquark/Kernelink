@@ -33,14 +33,38 @@
 #include <linux/mutex.h>
 #include <linux/device.h>
 #include <linux/atomic.h>
-#include <linux/kstrtox.h>
 #include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#include <linux/kstrtox.h>
+#endif
 
-/* Linux 6.10+ hides struct thermal_zone_device and removed the per-index
- * trip getters.  Allow an explicit override for vendor kernels that
- * backported one API set without changing the version number. */
+/* Compatibility matrix:
+ *   5.x      : public struct, no public trip getter API
+ *   6.6..6.9 : public struct, thermal_zone_get_num_trips/get_trip
+ *   6.10+    : opaque struct, thermal_zone_for_each_trip
+ *
+ * Explicit overrides support vendor kernels that backported one API set
+ * without changing LINUX_VERSION_CODE. */
 #ifndef KERNELINK_USE_LEGACY_TRIP_API
 #define KERNELINK_USE_LEGACY_TRIP_API (LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0))
+#endif
+
+#ifndef KERNELINK_TRIP_API
+#if KERNELINK_USE_LEGACY_TRIP_API
+#define KERNELINK_TRIP_API 1
+#else
+#define KERNELINK_TRIP_API 2
+#endif
+#endif
+/* 5.x has neither public trip getter API. Force this explicitly when
+ * compiling against a 5.x kernel tree if a vendor backport is absent. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0) && !defined(KERNELINK_FORCE_TRIP_API)
+#undef KERNELINK_TRIP_API
+#define KERNELINK_TRIP_API 0
+#endif
+
+#ifndef KERNELINK_USE_LEGACY_ZONE_STRUCT
+#define KERNELINK_USE_LEGACY_ZONE_STRUCT (LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0))
 #endif
 
 #define KI_MAX_CLUSTERS 16
@@ -100,7 +124,7 @@ MODULE_PARM_DESC(zones, "Optional comma-separated CPU thermal zone type names");
 
 struct ki_zone {
 	struct thermal_zone_device *tz;
-	const char *name;
+	char name[THERMAL_NAME_LENGTH];
 	int passive_trip_mc;
 };
 
@@ -145,22 +169,32 @@ static int ki_is_cpu_zone_name(const char *type)
 	return 0;
 }
 
+static struct device *ki_zone_device(struct thermal_zone_device *tz)
+{
+#if KERNELINK_USE_LEGACY_ZONE_STRUCT
+	return &tz->device;
+#else
+	return thermal_zone_device(tz);
+#endif
+}
+
 /*
  * A registered thermal zone can be unregistered by its driver after init.
  * thermal_zone_get_zone_by_name() does not take a device reference, so the
  * module must pin every zone it keeps and drop the reference on exit.
  * Returns 1 when a new zone was added, 0 otherwise.
  */
-static int ki_zone_add(struct thermal_zone_device *tz, const char *type, int trusted)
+static int ki_zone_add(struct thermal_zone_device *tz, const char *name, int trusted)
 {
 	int i;
+	struct device *dev;
 
-	if (!tz || !type)
+	if (!tz || !name)
 		return 0;
 	if (!trusted) {
-		if (!ki_is_cpu_zone_name(type))
+		if (!ki_is_cpu_zone_name(name))
 			return 0;
-		if (ki_str_contains(type, "cpu_therm") || ki_str_contains(type, "cpu-therm"))
+		if (ki_str_contains(name, "cpu_therm") || ki_str_contains(name, "cpu-therm"))
 			return 0;
 	}
 	if (ki_zone_count >= (int)ARRAY_SIZE(ki_zones))
@@ -170,27 +204,27 @@ static int ki_zone_add(struct thermal_zone_device *tz, const char *type, int tru
 			return 0;
 	}
 
-	{
-		struct device *dev = thermal_zone_device(tz);
-
-		get_device(dev);
-		if (!device_is_registered(dev)) {
-			put_device(dev);
-			return 0;
-		}
+	dev = ki_zone_device(tz);
+	if (!dev)
+		return 0;
+	get_device(dev);
+	if (!device_is_registered(dev)) {
+		put_device(dev);
+		return 0;
 	}
 	ki_zones[ki_zone_count].tz = tz;
-	ki_zones[ki_zone_count].name = type;
+	strscpy(ki_zones[ki_zone_count].name, name,
+		sizeof(ki_zones[ki_zone_count].name));
 	ki_zones[ki_zone_count].passive_trip_mc = 0;
 	ki_zone_count++;
 	return 1;
 }
 
 /*
- * 6.12 hides the zone internals and removed thermal_zone_get_trip().
- * 6.10+ provides a locked iterator; 6.6 uses the per-index getters.
+ * Trip metadata is diagnostic only. 5.x has no public getter; 6.6 uses
+ * per-index getters; 6.10+ provides a locked iterator.
  */
-#if KERNELINK_USE_LEGACY_TRIP_API
+#if KERNELINK_TRIP_API == 1
 static void ki_read_zone_trip(struct ki_zone *z)
 {
 	struct thermal_trip trip;
@@ -210,7 +244,7 @@ static void ki_read_zone_trip(struct ki_zone *z)
 	}
 	z->passive_trip_mc = best;
 }
-#else
+#elif KERNELINK_TRIP_API == 2
 static int ki_trip_cb(struct thermal_trip *trip, void *data)
 {
 	int *best = data;
@@ -231,6 +265,11 @@ static void ki_read_zone_trip(struct ki_zone *z)
 	thermal_zone_for_each_trip(z->tz, ki_trip_cb, &best);
 	z->passive_trip_mc = best;
 }
+#else
+static void ki_read_zone_trip(struct ki_zone *z)
+{
+	z->passive_trip_mc = 0;
+}
 #endif
 
 static void ki_try_add_zone(const char *name, int trusted)
@@ -240,7 +279,7 @@ static void ki_try_add_zone(const char *name, int trusted)
 	tz = thermal_zone_get_zone_by_name(name);
 	if (IS_ERR_OR_NULL(tz))
 		return;
-	if (ki_zone_add(tz, thermal_zone_device_type(tz), trusted)) {
+	if (ki_zone_add(tz, name, trusted)) {
 		struct ki_zone *z = &ki_zones[ki_zone_count - 1];
 
 		ki_read_zone_trip(z);
@@ -547,7 +586,7 @@ static void ki_remove_all_zones(void)
 	mutex_lock(&ki_lock);
 	for (i = 0; i < ki_zone_count; i++) {
 		if (ki_zones[i].tz) {
-			put_device(thermal_zone_device(ki_zones[i].tz));
+			put_device(ki_zone_device(ki_zones[i].tz));
 			ki_zones[i].tz = NULL;
 		}
 	}
@@ -757,7 +796,7 @@ static int __init kernelink_init(void)
 
 	atomic_set(&ki_ready, 1);
 	ret = 0;
-	pr_info("kernelink: loaded v0.3.1-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	pr_info("kernelink: loaded v0.3.2-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
@@ -791,4 +830,4 @@ module_exit(kernelink_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DSH, humanquark");
 MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
-MODULE_VERSION("0.3.1-alpha");
+MODULE_VERSION("0.3.2-alpha");

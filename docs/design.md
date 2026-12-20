@@ -1,10 +1,10 @@
 # KernelInk 设计说明
 
-当前发布：`0.3.1-alpha`。
+当前发布：`0.3.2-alpha`。
 
 加载阶段：`service.sh`（late_start）自动加载；`post-fs-data.sh` 只保留为空操作。
 
-WebUI：`webroot/index.html`，KSU 黑色/蓝色液态玻璃界面，温度墙可写 `wall_c` sysfs 并持久化到 `wall.conf`。
+WebUI：`webroot/index.html`，KSU MIUIX 低饱和黑色界面，温度墙可写 `wall_c` sysfs 并持久化到 `wall.conf`。
 
 ## 目标
 

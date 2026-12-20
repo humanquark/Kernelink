@@ -178,6 +178,7 @@ fi
 
 if [ ! -r "$KO" ]; then
     printf '%s:failed\n' "$VER" > "$STATE" 2>/dev/null
+    printf 'kernel module not found: %s\n' "$KO" > "$MODDIR/load_error.txt" 2>/dev/null
     log_now "kernel module not found: $KO"
     exit 0
 fi
@@ -264,11 +265,16 @@ fi
 _rc=$?
 if [ "$_rc" -ne 0 ]; then
     printf '%s:failed\n' "$VER" > "$STATE" 2>/dev/null
+    {
+        printf 'insmod failed rc=%s\n' "$_rc"
+        dmesg 2>/dev/null | grep -i kernelink | tail -n 10
+    } > "$MODDIR/load_error.txt" 2>/dev/null
     log_now "insmod failed rc=$_rc; will retry next boot"
     exit 0
 fi
 
 printf '%s:ok\n' "$VER" > "$STATE" 2>/dev/null
+rm -f "$MODDIR/load_error.txt" 2>/dev/null
 clear_card_marker
 if [ "$_retry" = 1 ]; then
     rm -f "$DETECTED" "$SAFE_NEXT" 2>/dev/null

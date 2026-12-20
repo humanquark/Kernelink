@@ -41,13 +41,19 @@ KCFLAGS=-DKERNELINK_USE_LEGACY_TRIP_API=1 \
   sh scripts/build-kernel.sh /path/to/vendor-kernel
 ```
 
-Use `0` to force the 6.10+ locked iterator API.
+Use `0` to force the 6.10+ locked iterator API. Alternatively set
+`KERNELINK_TRIP_API=0|1|2` explicitly, or set
+`KERNELINK_USE_LEGACY_ZONE_STRUCT=1|0` for the zone device accessor.
+`build-kernel.sh` runs `scripts/check-kmi.py` when the target tree has
+`android/abi_gki_aarch64.stg`; non-KMI symbols now fail the build.
 
 ## Tested / target rows
 
 | Branch | Kernel tree | Status |
 |---|---|---|
-| android15-6.6 OnePlus SM8750 | current OnePlus Ace 6 tree | build + API compile |
+| android15-6.6 OnePlus SM8750 | current OnePlus Ace 6 tree | build + KMI check + real device hotfix |
+| Linux 5.10 upstream | `/root/workspace/linux-5.10` | object compile; no public trip getter |
+| Linux 5.15 upstream | `/root/workspace/linux-5.15` | object compile; no public trip getter |
 | linux-6.12 upstream | `/root/workspace/linux-6.12` | object compile; full vmlinux/Module.symvers test pending |
 | android16-6.12 GKI | target source needed | pending |
 | MediaTek 6.6 | target source needed | pending, generic zone scanner ready |
