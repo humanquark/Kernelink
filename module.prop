@@ -1,6 +1,6 @@
 id=kernelink
 name=KernelInk 内核态 CPU 温控
-version=0.3.2-alpha
-versionCode=3200
+version=0.3.3-alpha
+versionCode=3300
 author=DSH, humanquark
-description=内核态 CPU 温控 alpha：内核 delayed_work 采样物理 CPU 温区，按集群维护 freq_qos max 请求；不修改 trip、governor、hotplug 或 PMIC；延迟加载/启动保护；6.6/6.12 接口兼容、通用温区发现、cpufreq 生命周期处理；启动循环/强制重启检测与安全模式；KSU WebUI；6.6 GKI KMI 修复与 5.x 兼容；卸载自动释放全部频率请求。
+description=内核态 CPU 温控 alpha：内核 delayed_work 采样物理 CPU 温区，按集群维护可释放的 freq_qos max 请求；不修改 trip、governor、hotplug 或 PMIC；修复上限自引用锁死与满频不释放；6.6/6.12 接口兼容、通用温区发现、cpufreq 生命周期处理；启动循环/强制重启检测与安全模式；KSU WebUI；6.6 GKI KMI 修复与 5.x 兼容；卸载自动释放全部频率请求。

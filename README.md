@@ -1,11 +1,11 @@
-# KernelInk 内核态 CPU 温控 (0.3.2-alpha)
+# KernelInk 内核态 CPU 温控 (0.3.3-alpha)
 
-KernelInk 是一个内核态 CPU 温控调节器 0.3.2-alpha。
+KernelInk 是一个内核态 CPU 温控调节器 0.3.3-alpha。
 
 目标：
 
 - 用内核 delayed_work 采样物理 CPU 温区；
-- 用每集群 `freq_qos` 的 `FREQ_QOS_MAX` 请求限制最高频率；
+- 用每集群 `freq_qos` 的 `FREQ_QOS_MAX` 请求限制最高频率，满频时释放自己的请求；
 - 不修改 thermal trip、cooling、governor、CPU hotplug；
 - 模块卸载自动释放所有 freq_qos 请求。
 
@@ -17,7 +17,7 @@ KernelInk 是一个内核态 CPU 温控调节器 0.3.2-alpha。
 
 - 温度墙滑块（70–105℃，写入 `/sys/kernel/kernelink/wall_c`，并保存到 `wall.conf` 供下次启动加载）；
 - 当前 CPU 结温、目标/满频阈值、当前输出；
-- 每集群 freq_qos 上限/比例；
+- 每集群硬件范围、模块当前上限、系统有效上限；
 - 诊断数据折叠区，一次复制 status / zones / clusters / 参数 / dmesg。
 
 WebUI 通过 KernelSU / SukiSU 的 `webroot` 自动识别。
@@ -87,6 +87,20 @@ rmmod kernelink
 - 保持无 trip/governor/hotplug/PMIC 修改的安全边界；
 - 仍为单内核版本 alpha（OnePlus Ace 6 / SM8750 / 6.6.118）。
 
+
+## 0.3.3-alpha
+
+- 修复频率上限自引用导致的永久锁死：
+  - 控制基准改为 `policy->cpuinfo.min_freq/max_freq`，不再把已包含自身请求的 `policy->max` 当作硬件上限；
+  - 新增 `KI_CAP_RELEASE`（与 `FREQ_QOS_MAX_DEFAULT_VALUE` 一致）；温度低于 knee/满频时更新为无限制值，彻底退出上限聚合；
+  - 温度下降后立即释放模块自己的限制，不依赖重启，也不会保留旧上限；
+  - 步进限制改为使用固定硬件范围，避免限制范围随自身请求不断缩小；
+  - `policy->min` 仅作为外部最小频率约束，模块不会请求低于它；
+  - cpuinfo 范围非法时安全释放，不安装上限。
+- `clusters` 诊断字段改为 `hw_min`、`hw_max`、`cap`（`release` 或数值）、`effective_max`，明确区分硬件范围、模块上限和系统有效值，并兼容 WebUI 解析旧字段。
+- 新增 `tests/test-freq-math.sh`，覆盖 100% 释放、外部抬高上限不覆盖、重复更新不棘轮、降温释放、外部 min 让位、非法硬件范围和固定硬件步进。
+- WebUI 继续采用 MIUIX 黑色风格，改用更小圆角、更密卡片间距、更厚重的深灰卡面、更粗字重，去掉卡片阴影和多余高光；集群区改为显示当前有效频率与硬件上限。
+- 6.6 目标内核构建、modpost、GKI KMI 检查通过。
 
 ## 0.3.2-alpha
 

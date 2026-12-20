@@ -37,6 +37,7 @@
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
 #include <linux/kstrtox.h>
 #endif
+#include "kernelink_math.h"
 
 /* Compatibility matrix:
  *   5.x      : public struct, no public trip getter API
@@ -131,10 +132,11 @@ struct ki_zone {
 struct ki_cluster {
 	struct cpufreq_policy *policy;
 	struct freq_qos_request qos_req;
-	unsigned int min_freq;
-	unsigned int max_freq;
-	unsigned int last_req;
+	unsigned int hw_min_freq;
+	unsigned int hw_max_freq;
+	unsigned int cap_freq;
 	int active;
+	int cap_active;
 	unsigned int cpu;
 };
 
@@ -375,12 +377,18 @@ static int ki_add_policy(struct cpufreq_policy *policy)
 	memset(c, 0, sizeof(*c));
 	c->policy = policy;
 	c->cpu = policy->cpu;
-	c->min_freq = policy->min;
-	c->max_freq = policy->max;
-	c->last_req = policy->max;
+	/*
+	 * cpuinfo is the stable hardware range. policy->min/max are runtime
+	 * aggregates and policy->max already includes our own max request.
+	 * Never use those as the control range or the module will ratchet
+	 * itself down permanently.
+	 */
+	c->hw_min_freq = policy->cpuinfo.min_freq;
+	c->hw_max_freq = policy->cpuinfo.max_freq;
+	c->cap_freq = KI_CAP_RELEASE;
 
 	ret = freq_qos_add_request(&policy->constraints, &c->qos_req,
-				   FREQ_QOS_MAX, c->max_freq);
+				   FREQ_QOS_MAX, KI_CAP_RELEASE);
 	if (ret < 0) {
 		c->policy = NULL;
 		mutex_unlock(&ki_lock);
@@ -389,8 +397,8 @@ static int ki_add_policy(struct cpufreq_policy *policy)
 	c->active = 1;
 	ki_cluster_count++;
 	if (debug)
-		pr_info("kernelink: policy cpu=%u min=%u max=%u\n",
-			c->cpu, c->min_freq, c->max_freq);
+		pr_info("kernelink: policy cpu=%u hw_min=%u hw_max=%u\n",
+			c->cpu, c->hw_min_freq, c->hw_max_freq);
 	mutex_unlock(&ki_lock);
 	return 1;
 }
@@ -464,24 +472,6 @@ static struct notifier_block ki_cpufreq_nb = {
 };
 static int ki_notifier_registered;
 
-static unsigned int ki_freq_for_scale(struct ki_cluster *c, int scale_pct)
-{
-	unsigned long long span;
-	unsigned int freq;
-
-	if (scale_pct < min_scale)
-		scale_pct = min_scale;
-	if (scale_pct > 100)
-		scale_pct = 100;
-	span = (unsigned long long)(c->max_freq - c->min_freq);
-	freq = c->min_freq + (unsigned int)(span * scale_pct / 100);
-	if (freq < c->min_freq)
-		freq = c->min_freq;
-	if (freq > c->max_freq)
-		freq = c->max_freq;
-	return freq;
-}
-
 static int ki_scale_from_temp(int temp_mc)
 {
 	int wall = wall_c * 1000;
@@ -504,29 +494,11 @@ static int ki_scale_from_temp(int temp_mc)
 	}
 }
 
-static int ki_clamp_step(struct ki_cluster *c, unsigned int want)
-{
-	long delta = (long)c->max_freq - (long)c->min_freq;
-	long max_step = delta * max_step_pct / 100;
-	long next = (long)want;
-
-	if (max_step < 1)
-		max_step = 1;
-	if (next > (long)c->last_req + max_step)
-		next = (long)c->last_req + max_step;
-	if (next < (long)c->last_req - max_step)
-		next = (long)c->last_req - max_step;
-	if (next < (long)c->min_freq)
-		next = (long)c->min_freq;
-	if (next > (long)c->max_freq)
-		next = (long)c->max_freq;
-	return (unsigned int)next;
-}
-
 static void ki_update_clusters(int temp_mc)
 {
 	int i, scale;
-	unsigned int want, next, pmin, pmax;
+	unsigned int next, pmin, pmax;
+	int cap_active;
 	int ret;
 
 	mutex_lock(&ki_lock);
@@ -536,25 +508,42 @@ static void ki_update_clusters(int temp_mc)
 
 		if (!c->active || !c->policy)
 			continue;
-		/* cpufreq policy bounds can change with cooling/performance modes.
-		 * Zero means the policy is transiently offline; skip this round. */
+		/*
+		 * pmin/pmax are runtime aggregates for diagnostics and for the
+		 * first step when a restriction is applied. They are never the
+		 * frequency-control base: pmax includes our own max request.
+		 */
 		pmin = READ_ONCE(c->policy->min);
 		pmax = READ_ONCE(c->policy->max);
 		if (pmin == 0 || pmax == 0 || pmin > pmax)
 			continue;
-		c->min_freq = pmin;
-		c->max_freq = pmax;
-		want = ki_freq_for_scale(c, scale);
-		next = ki_clamp_step(c, want);
-		if (next < pmin)
-			next = pmin;
-		if (next > pmax)
-			next = pmax;
-		if (next == c->last_req)
+
+		next = ki_next_cap(c->hw_min_freq, c->hw_max_freq,
+				   pmin, pmax, scale, min_scale,
+				   max_step_pct, c->cap_active,
+				   c->cap_freq, &cap_active);
+		if (next == KI_CAP_RELEASE) {
+			if (!c->cap_active)
+				continue;
+			ret = freq_qos_update_request(&c->qos_req,
+						      FREQ_QOS_MAX_DEFAULT_VALUE);
+			if (ret >= 0) {
+				c->cap_active = 0;
+				c->cap_freq = KI_CAP_RELEASE;
+			} else {
+				pr_warn("kernelink: freq_qos release failed %d\n",
+					ret);
+			}
 			continue;
-		ret = freq_qos_update_request(&c->qos_req, next);
+		}
+		if (!cap_active)
+			continue;
+		if (c->cap_active && next == c->cap_freq)
+			continue;
+		ret = freq_qos_update_request(&c->qos_req, (s32)next);
 		if (ret >= 0) {
-			c->last_req = next;
+			c->cap_active = 1;
+			c->cap_freq = next;
 			if (debug)
 				pr_info("kernelink: cpu=%u temp=%d scale=%d freq=%u\n",
 					c->cpu, temp_mc, scale, next);
@@ -643,10 +632,19 @@ static ssize_t cluster_list_show(struct kobject *kobj, struct kobj_attribute *at
 	for (i = 0; i < ki_cluster_count && n < PAGE_SIZE - 80; i++) {
 		struct ki_cluster *c = &ki_clusters[i];
 
+		if (!c->policy)
+			continue;
 		n += scnprintf(buf + n, PAGE_SIZE - n,
-			       "cpu=%u min=%u max=%u req=%u scale=%d\n",
-			       c->cpu, c->min_freq, c->max_freq,
-			       c->last_req, ki_last_scale);
+			       "cpu=%u hw_min=%u hw_max=%u cap=",
+			       c->cpu, c->hw_min_freq, c->hw_max_freq);
+		if (c->cap_active)
+			n += scnprintf(buf + n, PAGE_SIZE - n, "%u",
+				       c->cap_freq);
+		else
+			n += scnprintf(buf + n, PAGE_SIZE - n, "release");
+		n += scnprintf(buf + n, PAGE_SIZE - n,
+			       " effective_max=%u scale=%d\n",
+			       READ_ONCE(c->policy->max), ki_last_scale);
 	}
 	mutex_unlock(&ki_lock);
 	return n;
@@ -725,6 +723,7 @@ static int __init kernelink_init(void)
 {
 	int ret;
 
+	BUILD_BUG_ON(KI_CAP_RELEASE != (unsigned int)FREQ_QOS_MAX_DEFAULT_VALUE);
 	if (wall_c < KI_MIN_WALL_C || wall_c > KI_MAX_WALL_C) {
 		pr_err("kernelink: invalid wall_c=%d\n", wall_c);
 		return -EINVAL;
@@ -796,7 +795,7 @@ static int __init kernelink_init(void)
 
 	atomic_set(&ki_ready, 1);
 	ret = 0;
-	pr_info("kernelink: loaded v0.3.2-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
+	pr_info("kernelink: loaded v0.3.3-alpha wall=%dC target_margin=%dC knee_margin=%dC interval=%dms zones=%d clusters=%d\n",
 		wall_c, target_margin_c, knee_margin_c, interval_ms,
 		ki_zone_count, ki_cluster_count);
 	INIT_DELAYED_WORK(&ki_work, ki_work_fn);
@@ -830,4 +829,4 @@ module_exit(kernelink_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DSH, humanquark");
 MODULE_DESCRIPTION("KernelInk kernel-space CPU thermal controller (alpha)");
-MODULE_VERSION("0.3.2-alpha");
+MODULE_VERSION("0.3.3-alpha");
